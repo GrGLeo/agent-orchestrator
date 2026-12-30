@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-orchestrator"
+version = "0.1.0"
+description = "SQLite-backed message-passing orchestrator for multi-agent development workflows"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+orch = "orch.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["orch*"]
+
+[tool.setuptools.package-data]
+orch = ["schema.sql"]

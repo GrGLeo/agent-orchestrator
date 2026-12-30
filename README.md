@@ -17,7 +17,8 @@ agent-to-agent RPC, full audit trail, restart-safe.
 
 - **M1 (done)** — SQLite schema + `orch` message/task CLI, manual task flow.
 - **M2 (current)** — Interactive vibe agents in herdr workspaces (`orch up`,
-  `orch spawn`), plus an optional headless supervisor mode; heartbeats,
+  `orch spawn`), MCP tools for the orchestrator, an autopilot watcher
+  (`orch watch`), plus an optional headless supervisor mode; heartbeats,
   leases, crash recovery.
 - **M3** — Reviewer + architect roles; full assign → implement → review loop.
 - **M4** — `glab` integration: issue sync, MR creation, review comments.
@@ -113,6 +114,37 @@ launches the interactive developer vibe, and sends the assign message.
 List tools return wrapped objects (`{"tasks": [...]}`, `{"messages": [...]}`,
 `{"agents": [...]}`). The MCP SDK is pinned to `mcp>=1.2,<2` (v1 FastMCP API).
 
+### Autopilot (`orch watch`)
+
+Interactive vibe TUIs only act when prompted, so the watcher closes the
+loop between panes:
+
+```bash
+# Opt-in: let role agents run tools without approval prompts
+# (security-relevant — only use in workspaces you trust)
+uv run orch agent install-templates --auto-approve --force
+
+# Start the autopilot loop
+uv run orch watch
+```
+
+- Every `--interval` seconds (default 5), the watcher checks each agent pane
+  with `herdr pane get`: live panes get a heartbeat (and are marked `idle`
+  again if they were `offline`); dead panes mark the agent `offline` and log
+  a `watch.offline` event.
+- When an agent has pending inbox messages with an id newer than its last
+  nudge, the watcher types a nudge into its pane via `herdr pane run`:
+  *"[orch-watch] N pending message(s)… read them with `orch message inbox
+  --agent <id>`"*. Each message is nudged **at most once** — no spam; new
+  mail triggers a new nudge. This works for the orchestrator too, so a dev's
+  `result` prompts the orchestrator to keep the workflow moving.
+- Options: `--agents dev-1,rev-1` to limit scope, `--no-nudge-orchestrator`,
+  `--once` for a single tick.
+- Limits: a nudge is just input — the agent still decides what to do, and
+  without `--auto-approve` it may stop at tool approval prompts. The watcher
+  does not auto-requeue interactive agents' tasks (that exists for headless
+  workers via `orch task requeue`).
+
 ### Autonomous mode (optional)
 
 The headless execution path is still available for unattended work:
@@ -145,5 +177,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (30 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (34 tests, fake herdr/vibe — no real services needed)
 ```

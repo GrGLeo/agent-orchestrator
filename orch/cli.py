@@ -524,9 +524,13 @@ def agent_install_templates(
     agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
     prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
     force: bool = typer.Option(False, "--force", help="Overwrite existing files"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Add bypass_tool_permissions=true to role TOMLs (agents run tools without asking)",
+    ),
 ):
     """Install vibe role templates into ~/.vibe/agents and ~/.vibe/prompts."""
-    for line in install_templates(agents_dir, prompts_dir, force):
+    for line in install_templates(agents_dir, prompts_dir, force, auto_approve):
         typer.echo(line)
 
 
@@ -660,3 +664,35 @@ def mcp_install(
     block = install_mcp_config(config_file, get_db(ctx), bin_dir)
     typer.echo(f"wrote MCP config to {config_file}:\n{block}")
     typer.echo("Restart vibe to load the agent-orchestrator MCP tools.")
+
+
+@app.command()
+def watch(
+    ctx: typer.Context,
+    interval: float = typer.Option(5.0, "--interval"),
+    once: bool = typer.Option(False, "--once", help="Run one iteration and exit"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    agents: Optional[str] = typer.Option(
+        None, "--agents", help="Comma-separated agent ids to watch (default: all with panes)",
+    ),
+    no_nudge_orchestrator: bool = typer.Option(
+        False, "--no-nudge-orchestrator",
+        help="Heartbeat the orchestrator pane but don't nudge it",
+    ),
+):
+    """Autopilot: heartbeat interactive panes and nudge them on new mail."""
+    import json as jsonlib
+
+    from .watch import WatchError, run_watch
+
+    agent_ids = [a.strip() for a in agents.split(",") if a.strip()] if agents else None
+    try:
+        result = run_watch(
+            get_db(ctx), interval=interval, once=once,
+            herdr_binary=herdr_binary, only_agent_ids=agent_ids,
+            nudge_orchestrator=not no_nudge_orchestrator,
+        )
+    except WatchError as e:
+        fail(str(e))
+    if once:
+        typer.echo(jsonlib.dumps(result))

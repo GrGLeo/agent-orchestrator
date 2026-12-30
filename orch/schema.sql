@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS workspaces (
     created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS watch_state (
+    agent_id               TEXT PRIMARY KEY REFERENCES agents(id),
+    last_nudged_message_id INTEGER NOT NULL DEFAULT 0,
+    last_nudge_at          TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (to_agent, status);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);

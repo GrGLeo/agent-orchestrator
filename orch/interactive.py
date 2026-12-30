@@ -15,7 +15,8 @@ class InteractiveError(RuntimeError):
     pass
 
 
-def install_templates(agents_dir: Path, prompts_dir: Path, force: bool = False) -> list[str]:
+def install_templates(agents_dir: Path, prompts_dir: Path, force: bool = False,
+                      auto_approve: bool = False) -> list[str]:
     """Copy role agent TOMLs and prompt Markdown files into vibe's dirs."""
     installed = []
     for role in ROLES:
@@ -28,7 +29,13 @@ def install_templates(agents_dir: Path, prompts_dir: Path, force: bool = False) 
             if dst.exists() and not force:
                 installed.append(f"skipped {dst} (exists; use --force to overwrite)")
                 continue
-            dst.write_text(src.read_text())
+            content = src.read_text()
+            if auto_approve and suffix == ".toml":
+                content += (
+                    "\nbypass_tool_permissions = true"
+                    "  # added by install-templates --auto-approve\n"
+                )
+            dst.write_text(content)
             installed.append(f"installed {dst}")
     return installed
 

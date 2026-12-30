@@ -69,5 +69,8 @@ class HerdrClient:
         except KeyError:
             raise HerdrError(f"unexpected pane split response: {data!r}")
 
+    def pane_get(self, pane_id: str):
+        return self._call("pane", "get", pane_id)
+
     def workspace_close(self, workspace_id: str):
         return self._call("workspace", "close", workspace_id)

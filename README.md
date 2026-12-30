@@ -121,13 +121,23 @@ Interactive vibe TUIs only act when prompted, so the watcher closes the
 loop between panes:
 
 ```bash
-# Opt-in: let role agents run tools without approval prompts
+# Opt-in: launch agents without tool approval prompts
 # (security-relevant — only use in workspaces you trust)
-uv run orch agent install-templates --auto-approve --force
+uv run orch up --cwd ~/code/my-project --auto-approve
+uv run orch spawn --agent dev-1 --role developer --task 1 --auto-approve
+# MCP equivalent: spawn_agent(..., auto_approve=true)
+# Headless mode: orch worker run ... --auto-approve
+# Alternative: bake it into the templates with
+#   orch agent install-templates --auto-approve --force
 
 # Start the autopilot loop
-uv run orch watch
+uv run orch watch --auto-review
 ```
+
+`--auto-approve` maps to vibe's native `--auto-approve`/`--yolo` flag
+(verified on vibe 2.23.2): all tool calls are approved for that session.
+Existing sessions keep their old permissions — relaunch them with the flag
+to change that.
 
 - Every `--interval` seconds (default 5), the watcher checks each agent pane
   with `herdr pane get`: live panes get a heartbeat (and are marked `idle`
@@ -189,5 +199,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (48 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (50 tests, fake herdr/vibe — no real services needed)
 ```

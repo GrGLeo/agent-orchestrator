@@ -55,6 +55,7 @@ def spawn_agent(
     prompt: Optional[str] = None,
     label: Optional[str] = None,
     focus: bool = False,
+    auto_approve: bool = False,
     herdr_binary: str = "herdr",
     vibe_binary: str = "vibe",
     agents_dir: Optional[str] = None,
@@ -69,7 +70,8 @@ def spawn_agent(
     """
     return _spawn_agent(
         _db_path(), agent_id, role, task_id=task_id, prompt=prompt,
-        label=label, focus=focus, herdr_binary=herdr_binary,
+        label=label, focus=focus, auto_approve=auto_approve,
+        herdr_binary=herdr_binary,
         vibe_binary=vibe_binary,
         agents_dir=Path(agents_dir) if agents_dir else DEFAULT_AGENTS_DIR,
         prompts_dir=Path(prompts_dir) if prompts_dir else DEFAULT_PROMPTS_DIR,

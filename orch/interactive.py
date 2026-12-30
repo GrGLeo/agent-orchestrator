@@ -59,11 +59,13 @@ def default_bin_dir() -> Path:
 
 
 def build_launch_command(db_path, agent_id, role, cwd, initial_prompt,
-                         vibe_binary="vibe", bin_dir=None) -> str:
+                         vibe_binary="vibe", bin_dir=None,
+                         auto_approve=False) -> str:
     """Shell command that starts an interactive vibe TUI in a herdr pane.
 
     The pane shell gets ORCH_DB and the orch CLI on PATH so the agent can
-    coordinate through SQLite from inside vibe.
+    coordinate through SQLite from inside vibe. auto_approve adds vibe's
+    --auto-approve flag (all tool calls approved without prompting).
     """
     bin_dir = Path(bin_dir) if bin_dir else default_bin_dir()
     db_path = str(Path(db_path).resolve())
@@ -74,7 +76,8 @@ def build_launch_command(db_path, agent_id, role, cwd, initial_prompt,
     vibe = (
         f"{shlex.quote(vibe_binary)} --agent {shlex.quote(role)}"
         f" --workdir {shlex.quote(str(cwd))} --trust"
-        f" {shlex.quote(initial_prompt)}"
+        + (" --auto-approve" if auto_approve else "")
+        + f" {shlex.quote(initial_prompt)}"
     )
     return env + vibe
 
@@ -111,7 +114,7 @@ def _log_event(conn, actor, action, task_id=None, detail=""):
 
 
 def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
-                cwd=None, focus=False, label=None,
+                cwd=None, focus=False, label=None, auto_approve=False,
                 herdr_binary="herdr", vibe_binary="vibe", bin_dir=None,
                 agents_dir=DEFAULT_AGENTS_DIR,
                 prompts_dir=DEFAULT_PROMPTS_DIR) -> dict:
@@ -186,6 +189,7 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
             db_path, agent_id, role, pane_cwd,
             build_initial_prompt(agent_id, role, task_id, task_title),
             vibe_binary=vibe_binary, bin_dir=bin_dir,
+            auto_approve=auto_approve,
         )
         client.pane_run(new_pane, command)
         return {

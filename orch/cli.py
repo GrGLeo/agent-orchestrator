@@ -501,6 +501,10 @@ def worker_run(
     lease: int = typer.Option(DEFAULT_LEASE_SECONDS, "--lease"),
     heartbeat_interval: float = typer.Option(10.0, "--heartbeat-interval"),
     max_turns: Optional[int] = typer.Option(None, "--max-turns"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Run vibe with --auto-approve (no tool approval prompts)",
+    ),
 ):
     """Execute an assign message with vibe (runs inside the workspace pane)."""
     try:
@@ -510,6 +514,7 @@ def worker_run(
             lease_seconds=lease,
             heartbeat_interval=heartbeat_interval,
             max_turns=max_turns,
+            auto_approve=auto_approve,
         )
     except WorkerError as e:
         fail(str(e))
@@ -559,6 +564,10 @@ def up(
     cwd: Path = typer.Option(Path.cwd(), "--cwd", help="Project directory for the workspace"),
     label: str = typer.Option("orchestrator", "--label"),
     focus: bool = typer.Option(False, "--focus", help="Focus the new workspace"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Launch vibe with --auto-approve (no tool approval prompts)",
+    ),
     herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
     vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
     bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing the orch CLI"),
@@ -593,6 +602,7 @@ def up(
             get_db(ctx), "orchestrator", "orchestrator", cwd,
             build_initial_prompt("orchestrator", "orchestrator"),
             vibe_binary=vibe_binary, bin_dir=bin_dir,
+            auto_approve=auto_approve,
         )
         try:
             client.pane_run(ids["pane_id"], command)
@@ -617,6 +627,10 @@ def spawn(
     label: Optional[str] = typer.Option(None, "--label", help="Tab label (default: agent id)"),
     cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new tab (default: orchestrator cwd)"),
     focus: bool = typer.Option(False, "--focus", help="Focus the new tab"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Launch vibe with --auto-approve (no tool approval prompts)",
+    ),
     herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
     vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
     bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
@@ -627,7 +641,7 @@ def spawn(
     try:
         result = spawn_agent(
             get_db(ctx), agent, role.value, task_id=task, prompt=prompt,
-            cwd=cwd, focus=focus, label=label,
+            cwd=cwd, focus=focus, label=label, auto_approve=auto_approve,
             herdr_binary=herdr_binary, vibe_binary=vibe_binary,
             bin_dir=bin_dir, agents_dir=agents_dir, prompts_dir=prompts_dir,
         )

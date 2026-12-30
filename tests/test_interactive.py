@@ -141,6 +141,17 @@ def test_up_launches_interactive_orchestrator(db, fake_herdr, templates, tmp_pat
     assert "--trust" in launch
 
 
+def test_up_with_auto_approve(db, fake_herdr, templates, tmp_path):
+    result = run_cli(db, "up", "--cwd", str(tmp_path),
+                     "--herdr-binary", fake_herdr["binary"],
+                     "--agents-dir", str(templates["agents"]),
+                     "--prompts-dir", str(templates["prompts"]),
+                     "--auto-approve")
+    assert result.exit_code == 0, output(result)
+    launch = fake_herdr["log"].read_text().split("pane run w1:p1 :: ")[1]
+    assert "--auto-approve" in launch
+
+
 def test_up_without_templates_fails(db, fake_herdr, tmp_path):
     result = run_cli(db, "up", "--cwd", str(tmp_path),
                      "--herdr-binary", fake_herdr["binary"],

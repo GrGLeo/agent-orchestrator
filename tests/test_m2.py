@@ -213,6 +213,19 @@ def test_worker_failure_blocks_task(db, fake_bins, tmp_path, monkeypatch):
     assert json.loads(result_msg["payload_json"])["exit_code"] == 3
 
 
+def test_worker_auto_approve_flag(db, fake_bins, tmp_path):
+    setup_agents(db)
+    create_workspace(db, fake_bins, tmp_path)
+    assign_task(db)
+    launch(db, fake_bins)
+    result = run_cli(db, "worker", "run", "--agent", "dev-1", "--message", "1",
+                     "--vibe-binary", fake_bins["vibe"],
+                     "--heartbeat-interval", "0.05", "--auto-approve")
+    assert result.exit_code == 0, output(result)
+    vibe_args = json.loads(fake_bins["vibe_log"].read_text().splitlines()[0])
+    assert "--auto-approve" in vibe_args
+
+
 def test_expired_lease_requeues_and_relaunches(db, fake_bins, tmp_path):
     setup_agents(db)
     create_workspace(db, fake_bins, tmp_path)

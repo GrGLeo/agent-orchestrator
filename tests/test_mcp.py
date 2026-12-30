@@ -185,6 +185,7 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
         "agent_id": "dev-1",
         "role": "developer",
         "prompt": "Implement OAuth2 login with GitHub",
+        "auto_approve": True,
         "herdr_binary": fake_herdr["binary"],
         "agents_dir": str(templates["agents"]),
         "prompts_dir": str(templates["prompts"]),
@@ -204,7 +205,9 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
     assert message["type"] == "assign"
     assert "Implement OAuth2 login with GitHub" in message["body"]
     assert agent["role"] == "developer"
-    assert "pane run w1:p2" in fake_herdr["log"].read_text()
+    log = fake_herdr["log"].read_text()
+    assert "pane run w1:p2" in log
+    assert "--auto-approve" in log
 
 
 def test_mcp_request_review(db):

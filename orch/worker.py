@@ -39,7 +39,8 @@ def build_prompt(task, message) -> str:
 
 
 def run_worker(db_path, agent_id, message_id, vibe_binary="vibe",
-               lease_seconds=300, heartbeat_interval=10.0, max_turns=None):
+               lease_seconds=300, heartbeat_interval=10.0, max_turns=None,
+               auto_approve=False):
     conn = connect(db_path)
     try:
         message = conn.execute(
@@ -83,6 +84,8 @@ def run_worker(db_path, agent_id, message_id, vibe_binary="vibe",
             vibe_binary, "-p", prompt,
             "--workdir", cwd, "--trust", "--output", "json",
         ]
+        if auto_approve:
+            cmd.append("--auto-approve")
         if max_turns:
             cmd += ["--max-turns", str(max_turns)]
 

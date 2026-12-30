@@ -10,6 +10,24 @@ from typing import Optional
 import typer
 
 from .db import DEFAULT_LEASE_SECONDS, connect, init_db, iso, utcnow
+from .herdr import HerdrClient, HerdrError
+from .interactive import (
+    DEFAULT_AGENTS_DIR,
+    DEFAULT_PROMPTS_DIR,
+    InteractiveError,
+    build_initial_prompt,
+    build_launch_command,
+    check_templates,
+    install_templates,
+    spawn_agent,
+)
+from .recovery import requeue_expired
+from .supervisor import (
+    DEFAULT_WORKER_COMMAND,
+    SupervisorError,
+    run_supervisor,
+)
+from .worker import WorkerError, run_worker
 
 
 class Role(str, Enum):
@@ -46,10 +64,18 @@ agent_app = typer.Typer(help="Manage agents", no_args_is_help=True)
 task_app = typer.Typer(help="Manage tasks", no_args_is_help=True)
 message_app = typer.Typer(help="Send and receive messages", no_args_is_help=True)
 event_app = typer.Typer(help="Inspect the audit log", no_args_is_help=True)
+workspace_app = typer.Typer(help="Manage herdr workspaces", no_args_is_help=True)
+supervisor_app = typer.Typer(help="Run agent supervisors", no_args_is_help=True)
+worker_app = typer.Typer(help="Run workers inside workspaces", no_args_is_help=True)
+mcp_app = typer.Typer(help="MCP server for vibe agents", no_args_is_help=True)
 app.add_typer(agent_app, name="agent")
 app.add_typer(task_app, name="task")
 app.add_typer(message_app, name="message")
 app.add_typer(event_app, name="event")
+app.add_typer(workspace_app, name="workspace")
+app.add_typer(supervisor_app, name="supervisor")
+app.add_typer(worker_app, name="worker")
+app.add_typer(mcp_app, name="mcp")
 
 
 def fail(message):
@@ -65,13 +91,8 @@ def get_conn(ctx: typer.Context) -> sqlite3.Connection:
     db = get_db(ctx)
     if not Path(db).exists():
         fail(f"database '{db}' does not exist; run 'orch --db {db} init' first")
-    conn = connect(db)
-    try:
-        conn.execute("SELECT 1 FROM agents LIMIT 1").fetchone()
-    except sqlite3.OperationalError:
-        conn.close()
-        fail(f"database '{db}' is not initialized; run 'orch --db {db} init' first")
-    return conn
+    init_db(db)  # idempotent: creates the schema or migrates an existing db
+    return connect(db)
 
 
 def read_text_arg(inline: Optional[str], file_path: Optional[Path]) -> str:
@@ -91,6 +112,17 @@ def log_event(conn, actor, action, task_id=None, detail=""):
     conn.execute(
         "INSERT INTO events (task_id, actor, action, detail) VALUES (?, ?, ?, ?)",
         (task_id, actor, action, detail),
+    )
+
+
+def upsert_workspace(conn, agent_id, workspace_id, tab_id, pane_id, cwd):
+    conn.execute(
+        "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(agent_id) DO UPDATE SET"
+        " workspace_id = excluded.workspace_id, tab_id = excluded.tab_id,"
+        " pane_id = excluded.pane_id, cwd = excluded.cwd",
+        (agent_id, workspace_id, tab_id, pane_id, cwd),
     )
 
 
@@ -214,12 +246,7 @@ def claim(
         conn.execute("BEGIN IMMEDIATE")
         require_agent(conn, agent)
         require_agent(conn, orchestrator)
-        now = iso(utcnow())
-        conn.execute(
-            "UPDATE tasks SET status = 'open', assignee = NULL, lease_expires = NULL"
-            " WHERE status = 'assigned' AND lease_expires < ?",
-            (now,),
-        )
+        requeue_expired(conn)
         row = conn.execute(
             "SELECT * FROM tasks WHERE status = 'open' ORDER BY id LIMIT 1"
         ).fetchone()
@@ -384,3 +411,292 @@ def list_events(
             f"[{r['id']}] {r['created_at']} {r['actor']} {r['action']}"
             f" (task {r['task_id'] or '-'}) {r['detail']}"
         )
+
+
+@task_app.command("requeue")
+def requeue_tasks(ctx: typer.Context):
+    """Requeue tasks whose lease expired (e.g. crashed workers)."""
+    with closing(get_conn(ctx)) as conn, conn:
+        task_ids = requeue_expired(conn)
+    if task_ids:
+        typer.echo(f"requeued tasks: {task_ids}")
+    else:
+        typer.echo("no expired tasks")
+
+
+@workspace_app.command("create")
+def workspace_create(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent", help="Agent that owns the workspace"),
+    cwd: Path = typer.Option(..., "--cwd", help="Project directory for the workspace"),
+    label: Optional[str] = typer.Option(None, "--label"),
+    env: Optional[list[str]] = typer.Option(None, "--env", help="KEY=VALUE, repeatable"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+):
+    """Create a herdr workspace for an agent and remember its pane."""
+    env_dict = {}
+    for item in env or []:
+        if "=" not in item:
+            fail(f"invalid --env '{item}'; expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        env_dict[key] = value
+    try:
+        ids = HerdrClient(herdr_binary).workspace_create(
+            str(cwd), label=label, env=env_dict
+        )
+    except HerdrError as e:
+        fail(str(e))
+    with closing(get_conn(ctx)) as conn, conn:
+        require_agent(conn, agent)
+        conn.execute(
+            "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd)"
+            " VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT(agent_id) DO UPDATE SET"
+            " workspace_id = excluded.workspace_id, tab_id = excluded.tab_id,"
+            " pane_id = excluded.pane_id, cwd = excluded.cwd",
+            (agent, ids["workspace_id"], ids["tab_id"], ids["pane_id"], str(cwd)),
+        )
+        log_event(conn, agent, "workspace.created", detail=ids["workspace_id"])
+    typer.echo(
+        f"workspace {ids['workspace_id']} registered for '{agent}'"
+        f" (pane {ids['pane_id']}, cwd {cwd})"
+    )
+
+
+@supervisor_app.command("run")
+def supervisor_run(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    poll_interval: float = typer.Option(5.0, "--poll-interval"),
+    once: bool = typer.Option(False, "--once", help="Run one iteration and exit"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    worker_command: str = typer.Option(
+        DEFAULT_WORKER_COMMAND, "--worker-command",
+        help="Template with {python} {db} {agent} {message} placeholders",
+    ),
+    lease: int = typer.Option(DEFAULT_LEASE_SECONDS, "--lease"),
+):
+    """Run the supervisor loop: heartbeat + launch workers in the herdr pane."""
+    try:
+        launched = run_supervisor(
+            get_db(ctx), agent,
+            herdr_binary=herdr_binary,
+            poll_interval=poll_interval,
+            once=once,
+            worker_command=worker_command,
+            lease_seconds=lease,
+        )
+    except (SupervisorError, HerdrError) as e:
+        fail(str(e))
+    if once:
+        typer.echo(f"launched: {launched}" if launched else "nothing to launch")
+
+
+@worker_app.command("run")
+def worker_run(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    message: int = typer.Option(..., "--message", help="Assign message id to execute"),
+    vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
+    lease: int = typer.Option(DEFAULT_LEASE_SECONDS, "--lease"),
+    heartbeat_interval: float = typer.Option(10.0, "--heartbeat-interval"),
+    max_turns: Optional[int] = typer.Option(None, "--max-turns"),
+):
+    """Execute an assign message with vibe (runs inside the workspace pane)."""
+    try:
+        result = run_worker(
+            get_db(ctx), agent, message,
+            vibe_binary=vibe_binary,
+            lease_seconds=lease,
+            heartbeat_interval=heartbeat_interval,
+            max_turns=max_turns,
+        )
+    except WorkerError as e:
+        fail(str(e))
+    typer.echo(
+        f"worker finished: result {result['result_id']},"
+        f" exit {result['exit_code']}, task {result['status']}"
+    )
+
+
+@agent_app.command("install-templates")
+def agent_install_templates(
+    agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
+    prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing files"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Add bypass_tool_permissions=true to role TOMLs (agents run tools without asking)",
+    ),
+):
+    """Install vibe role templates into ~/.vibe/agents and ~/.vibe/prompts."""
+    for line in install_templates(agents_dir, prompts_dir, force, auto_approve):
+        typer.echo(line)
+
+
+@task_app.command("set-status")
+def task_set_status(
+    ctx: typer.Context,
+    id: int = typer.Option(..., "--id"),
+    status: TaskStatus = typer.Option(..., "--status"),
+    actor: str = typer.Option("orchestrator", "--actor"),
+):
+    """Set a task status (used by interactive agents)."""
+    with closing(get_conn(ctx)) as conn, conn:
+        row = conn.execute(
+            "UPDATE tasks SET status = ? WHERE id = ? RETURNING id",
+            (status.value, id),
+        ).fetchone()
+        if row is None:
+            fail(f"task {id} not found")
+        log_event(conn, actor, "task.status_changed", id, status.value)
+    typer.echo(f"task {id} -> {status.value}")
+
+
+@app.command()
+def up(
+    ctx: typer.Context,
+    cwd: Path = typer.Option(Path.cwd(), "--cwd", help="Project directory for the workspace"),
+    label: str = typer.Option("orchestrator", "--label"),
+    focus: bool = typer.Option(False, "--focus", help="Focus the new workspace"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing the orch CLI"),
+    agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
+    prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
+):
+    """Create the herdr workspace and start the interactive orchestrator TUI."""
+    try:
+        check_templates(agents_dir, prompts_dir, ["orchestrator"])
+    except InteractiveError as e:
+        fail(str(e))
+    init_db(get_db(ctx))
+    client = HerdrClient(herdr_binary)
+    conn = get_conn(ctx)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO agents (id, role, last_heartbeat)"
+                " VALUES ('orchestrator', 'orchestrator', ?)",
+                (iso(utcnow()),),
+            )
+        try:
+            ids = client.workspace_create(str(cwd), label=label, focus=focus)
+        except HerdrError as e:
+            fail(str(e))
+        with conn:
+            upsert_workspace(conn, "orchestrator", ids["workspace_id"],
+                             ids["tab_id"], ids["pane_id"], str(cwd))
+            log_event(conn, "orchestrator", "workspace.created",
+                      detail=ids["workspace_id"])
+        command = build_launch_command(
+            get_db(ctx), "orchestrator", "orchestrator", cwd,
+            build_initial_prompt("orchestrator", "orchestrator"),
+            vibe_binary=vibe_binary, bin_dir=bin_dir,
+        )
+        try:
+            client.pane_run(ids["pane_id"], command)
+        except HerdrError as e:
+            fail(str(e))
+    finally:
+        conn.close()
+    typer.echo(
+        f"workspace {ids['workspace_id']} ready; orchestrator starting"
+        f" in pane {ids['pane_id']}"
+    )
+    typer.echo("Attach to it with: herdr")
+
+
+@app.command()
+def spawn(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent", help="New agent id"),
+    role: Role = typer.Option(..., "--role"),
+    task: Optional[int] = typer.Option(None, "--task", help="Task to assign on spawn"),
+    prompt: Optional[str] = typer.Option(None, "--prompt", help="Ticket text; creates a task if --task is omitted"),
+    label: Optional[str] = typer.Option(None, "--label", help="Tab label (default: agent id)"),
+    cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new tab (default: orchestrator cwd)"),
+    focus: bool = typer.Option(False, "--focus", help="Focus the new tab"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
+    agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
+    prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
+):
+    """Open a new tab and start an interactive vibe agent for a role."""
+    try:
+        result = spawn_agent(
+            get_db(ctx), agent, role.value, task_id=task, prompt=prompt,
+            cwd=cwd, focus=focus, label=label,
+            herdr_binary=herdr_binary, vibe_binary=vibe_binary,
+            bin_dir=bin_dir, agents_dir=agents_dir, prompts_dir=prompts_dir,
+        )
+    except (InteractiveError, HerdrError) as e:
+        fail(str(e))
+    typer.echo(
+        f"agent '{result['agent_id']}' ({result['role']}) started in tab"
+        f" {result['tab_id']} (pane {result['pane_id']})"
+        + (f" with task {result['task_id']}" if result["task_id"] is not None else "")
+    )
+
+
+@mcp_app.command("serve")
+def mcp_serve():
+    """Run the MCP server over stdio (used by vibe's [[mcp_servers]])."""
+    from .mcp_server import main as mcp_main
+
+    mcp_main()
+
+
+@mcp_app.command("install")
+def mcp_install(
+    ctx: typer.Context,
+    config_file: Path = typer.Option(
+        Path.home() / ".vibe" / "config.toml", "--config-file",
+        help="vibe config file to update",
+    ),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
+):
+    """Register the agent-orchestrator MCP server in vibe's config.toml."""
+    from .mcp_server import install_mcp_config
+
+    try:
+        block, notes = install_mcp_config(config_file, get_db(ctx), bin_dir)
+    except ValueError as e:
+        fail(str(e))
+    for note in notes:
+        typer.echo(f"note: {note}")
+    typer.echo(f"wrote MCP config to {config_file}:\n{block}")
+    typer.echo("Restart vibe to load the agent-orchestrator MCP tools.")
+
+
+@app.command()
+def watch(
+    ctx: typer.Context,
+    interval: float = typer.Option(5.0, "--interval"),
+    once: bool = typer.Option(False, "--once", help="Run one iteration and exit"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    agents: Optional[str] = typer.Option(
+        None, "--agents", help="Comma-separated agent ids to watch (default: all with panes)",
+    ),
+    no_nudge_orchestrator: bool = typer.Option(
+        False, "--no-nudge-orchestrator",
+        help="Heartbeat the orchestrator pane but don't nudge it",
+    ),
+):
+    """Autopilot: heartbeat interactive panes and nudge them on new mail."""
+    import json as jsonlib
+
+    from .watch import WatchError, run_watch
+
+    agent_ids = [a.strip() for a in agents.split(",") if a.strip()] if agents else None
+    try:
+        result = run_watch(
+            get_db(ctx), interval=interval, once=once,
+            herdr_binary=herdr_binary, only_agent_ids=agent_ids,
+            nudge_orchestrator=not no_nudge_orchestrator,
+        )
+    except WatchError as e:
+        fail(str(e))
+    if once:
+        typer.echo(jsonlib.dumps(result))

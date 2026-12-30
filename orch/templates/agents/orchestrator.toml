@@ -1,0 +1,4 @@
+display_name = "Orchestrator"
+description = "Coordinates tasks and agent panes via the orch CLI"
+safety = "neutral"
+system_prompt_id = "orchestrator"

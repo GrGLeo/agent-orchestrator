@@ -1,0 +1,201 @@
+import shlex
+from datetime import datetime, timezone
+from pathlib import Path
+
+from .db import connect, init_db, iso
+from .herdr import HerdrClient
+
+TEMPLATES_DIR = Path(__file__).with_name("templates")
+ROLES = ("orchestrator", "developer", "reviewer", "architect")
+DEFAULT_AGENTS_DIR = Path.home() / ".vibe" / "agents"
+DEFAULT_PROMPTS_DIR = Path.home() / ".vibe" / "prompts"
+
+
+class InteractiveError(RuntimeError):
+    pass
+
+
+def install_templates(agents_dir: Path, prompts_dir: Path, force: bool = False,
+                      auto_approve: bool = False) -> list[str]:
+    """Copy role agent TOMLs and prompt Markdown files into vibe's dirs."""
+    installed = []
+    for role in ROLES:
+        for src, dst_dir, suffix in (
+            (TEMPLATES_DIR / "agents" / f"{role}.toml", agents_dir, ".toml"),
+            (TEMPLATES_DIR / "prompts" / f"{role}.md", prompts_dir, ".md"),
+        ):
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            dst = dst_dir / f"{role}{suffix}"
+            if dst.exists() and not force:
+                installed.append(f"skipped {dst} (exists; use --force to overwrite)")
+                continue
+            content = src.read_text()
+            if auto_approve and suffix == ".toml":
+                content += (
+                    "\nbypass_tool_permissions = true"
+                    "  # added by install-templates --auto-approve\n"
+                )
+            dst.write_text(content)
+            installed.append(f"installed {dst}")
+    return installed
+
+
+def check_templates(agents_dir: Path, prompts_dir: Path, roles) -> None:
+    missing = [
+        str(dir_ / f"{role}{suffix}")
+        for role in roles
+        for dir_, suffix in ((agents_dir, ".toml"), (prompts_dir, ".md"))
+        if not (dir_ / f"{role}{suffix}").is_file()
+    ]
+    if missing:
+        raise InteractiveError(
+            "missing vibe role templates: " + ", ".join(missing)
+            + "; run 'orch agent install-templates' first"
+        )
+
+
+def default_bin_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / ".venv" / "bin"
+
+
+def build_launch_command(db_path, agent_id, role, cwd, initial_prompt,
+                         vibe_binary="vibe", bin_dir=None) -> str:
+    """Shell command that starts an interactive vibe TUI in a herdr pane.
+
+    The pane shell gets ORCH_DB and the orch CLI on PATH so the agent can
+    coordinate through SQLite from inside vibe.
+    """
+    bin_dir = Path(bin_dir) if bin_dir else default_bin_dir()
+    db_path = str(Path(db_path).resolve())
+    env = (
+        f"export ORCH_DB={shlex.quote(db_path)}; "
+        f"export PATH={shlex.quote(str(bin_dir))}:$PATH; "
+    )
+    vibe = (
+        f"{shlex.quote(vibe_binary)} --agent {shlex.quote(role)}"
+        f" --workdir {shlex.quote(str(cwd))} --trust"
+        f" {shlex.quote(initial_prompt)}"
+    )
+    return env + vibe
+
+
+def build_initial_prompt(agent_id, role, task_id=None, task_title=None) -> str:
+    lines = [
+        f"You are '{agent_id}', a {role} agent coordinated through the orch CLI.",
+        f"Start by reading your inbox: orch message inbox --agent {agent_id}",
+    ]
+    if task_id is not None:
+        lines.append(
+            f"Task {task_id}{f' ({task_title})' if task_title else ''} has just"
+            " been assigned to you. Follow your role instructions to handle it."
+        )
+    return " ".join(lines)
+
+
+def _upsert_workspace(conn, agent_id, workspace_id, tab_id, pane_id, cwd):
+    conn.execute(
+        "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(agent_id) DO UPDATE SET"
+        " workspace_id = excluded.workspace_id, tab_id = excluded.tab_id,"
+        " pane_id = excluded.pane_id, cwd = excluded.cwd",
+        (agent_id, workspace_id, tab_id, pane_id, cwd),
+    )
+
+
+def _log_event(conn, actor, action, task_id=None, detail=""):
+    conn.execute(
+        "INSERT INTO events (task_id, actor, action, detail) VALUES (?, ?, ?, ?)",
+        (task_id, actor, action, detail),
+    )
+
+
+def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
+                cwd=None, focus=False, label=None,
+                herdr_binary="herdr", vibe_binary="vibe", bin_dir=None,
+                agents_dir=DEFAULT_AGENTS_DIR,
+                prompts_dir=DEFAULT_PROMPTS_DIR) -> dict:
+    """Open a new tab, register an agent, assign work, launch interactive vibe.
+
+    If `prompt` is given without `task_id`, a task is created from it first,
+    so a single call can create a dev and hand it a ticket.
+    """
+    if role not in ROLES:
+        raise InteractiveError(f"unknown role '{role}'; expected one of {ROLES}")
+    if role == "orchestrator":
+        raise InteractiveError("the orchestrator is started with 'orch up'")
+    check_templates(Path(agents_dir), Path(prompts_dir), [role])
+    init_db(db_path)
+    client = HerdrClient(herdr_binary)
+    conn = connect(db_path)
+    try:
+        orch_ws = conn.execute(
+            "SELECT * FROM workspaces WHERE agent_id = 'orchestrator'"
+        ).fetchone()
+        if orch_ws is None:
+            raise InteractiveError("no orchestrator workspace; run 'orch up' first")
+        with conn:
+            existing = conn.execute(
+                "SELECT role FROM agents WHERE id = ?", (agent_id,)
+            ).fetchone()
+            if existing and existing["role"] != role:
+                raise InteractiveError(
+                    f"agent '{agent_id}' is already registered as '{existing['role']}'"
+                )
+            conn.execute(
+                "INSERT OR IGNORE INTO agents (id, role, last_heartbeat)"
+                " VALUES (?, ?, ?)",
+                (agent_id, role, iso(datetime.now(timezone.utc))),
+            )
+        if task_id is None and prompt:
+            title = prompt.strip().splitlines()[0][:100] or "Untitled task"
+            with conn:
+                cur = conn.execute(
+                    "INSERT INTO tasks (title, spec) VALUES (?, ?)",
+                    (title, prompt),
+                )
+                task_id = cur.lastrowid
+                _log_event(conn, "orchestrator", "task.created", task_id, title)
+        pane_cwd = str(cwd) if cwd else orch_ws["cwd"]
+        tab = client.tab_create(orch_ws["workspace_id"], cwd=pane_cwd,
+                                label=label or agent_id, focus=focus)
+        new_pane = tab["pane_id"]
+        task_title = None
+        assign_message_id = None
+        with conn:
+            _upsert_workspace(conn, agent_id, orch_ws["workspace_id"],
+                              tab["tab_id"], new_pane, pane_cwd)
+            if task_id is not None:
+                task_row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                if task_row is None:
+                    raise InteractiveError(f"task {task_id} not found")
+                task_title = task_row["title"]
+                cur = conn.execute(
+                    "INSERT INTO messages (thread_id, task_id, from_agent,"
+                    " to_agent, type, body) VALUES (?, ?, 'orchestrator', ?,"
+                    " 'assign', ?)",
+                    (f"task-{task_id}", task_id, agent_id,
+                     prompt or task_row["spec"] or task_row["title"]),
+                )
+                assign_message_id = cur.lastrowid
+                _log_event(conn, agent_id, "task.assigned", task_id,
+                           f"message {assign_message_id}")
+        command = build_launch_command(
+            db_path, agent_id, role, pane_cwd,
+            build_initial_prompt(agent_id, role, task_id, task_title),
+            vibe_binary=vibe_binary, bin_dir=bin_dir,
+        )
+        client.pane_run(new_pane, command)
+        return {
+            "agent_id": agent_id,
+            "role": role,
+            "pane_id": new_pane,
+            "tab_id": tab["tab_id"],
+            "workspace_id": orch_ws["workspace_id"],
+            "task_id": task_id,
+            "assign_message_id": assign_message_id,
+        }
+    finally:
+        conn.close()

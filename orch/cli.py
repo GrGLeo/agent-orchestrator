@@ -10,6 +10,14 @@ from typing import Optional
 import typer
 
 from .db import DEFAULT_LEASE_SECONDS, connect, init_db, iso, utcnow
+from .herdr import HerdrClient, HerdrError
+from .recovery import requeue_expired
+from .supervisor import (
+    DEFAULT_WORKER_COMMAND,
+    SupervisorError,
+    run_supervisor,
+)
+from .worker import WorkerError, run_worker
 
 
 class Role(str, Enum):
@@ -46,10 +54,16 @@ agent_app = typer.Typer(help="Manage agents", no_args_is_help=True)
 task_app = typer.Typer(help="Manage tasks", no_args_is_help=True)
 message_app = typer.Typer(help="Send and receive messages", no_args_is_help=True)
 event_app = typer.Typer(help="Inspect the audit log", no_args_is_help=True)
+workspace_app = typer.Typer(help="Manage herdr workspaces", no_args_is_help=True)
+supervisor_app = typer.Typer(help="Run agent supervisors", no_args_is_help=True)
+worker_app = typer.Typer(help="Run workers inside workspaces", no_args_is_help=True)
 app.add_typer(agent_app, name="agent")
 app.add_typer(task_app, name="task")
 app.add_typer(message_app, name="message")
 app.add_typer(event_app, name="event")
+app.add_typer(workspace_app, name="workspace")
+app.add_typer(supervisor_app, name="supervisor")
+app.add_typer(worker_app, name="worker")
 
 
 def fail(message):
@@ -65,13 +79,8 @@ def get_conn(ctx: typer.Context) -> sqlite3.Connection:
     db = get_db(ctx)
     if not Path(db).exists():
         fail(f"database '{db}' does not exist; run 'orch --db {db} init' first")
-    conn = connect(db)
-    try:
-        conn.execute("SELECT 1 FROM agents LIMIT 1").fetchone()
-    except sqlite3.OperationalError:
-        conn.close()
-        fail(f"database '{db}' is not initialized; run 'orch --db {db} init' first")
-    return conn
+    init_db(db)  # idempotent: creates the schema or migrates an existing db
+    return connect(db)
 
 
 def read_text_arg(inline: Optional[str], file_path: Optional[Path]) -> str:
@@ -214,12 +223,7 @@ def claim(
         conn.execute("BEGIN IMMEDIATE")
         require_agent(conn, agent)
         require_agent(conn, orchestrator)
-        now = iso(utcnow())
-        conn.execute(
-            "UPDATE tasks SET status = 'open', assignee = NULL, lease_expires = NULL"
-            " WHERE status = 'assigned' AND lease_expires < ?",
-            (now,),
-        )
+        requeue_expired(conn)
         row = conn.execute(
             "SELECT * FROM tasks WHERE status = 'open' ORDER BY id LIMIT 1"
         ).fetchone()
@@ -384,3 +388,109 @@ def list_events(
             f"[{r['id']}] {r['created_at']} {r['actor']} {r['action']}"
             f" (task {r['task_id'] or '-'}) {r['detail']}"
         )
+
+
+@task_app.command("requeue")
+def requeue_tasks(ctx: typer.Context):
+    """Requeue tasks whose lease expired (e.g. crashed workers)."""
+    with closing(get_conn(ctx)) as conn, conn:
+        task_ids = requeue_expired(conn)
+    if task_ids:
+        typer.echo(f"requeued tasks: {task_ids}")
+    else:
+        typer.echo("no expired tasks")
+
+
+@workspace_app.command("create")
+def workspace_create(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent", help="Agent that owns the workspace"),
+    cwd: Path = typer.Option(..., "--cwd", help="Project directory for the workspace"),
+    label: Optional[str] = typer.Option(None, "--label"),
+    env: Optional[list[str]] = typer.Option(None, "--env", help="KEY=VALUE, repeatable"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+):
+    """Create a herdr workspace for an agent and remember its pane."""
+    env_dict = {}
+    for item in env or []:
+        if "=" not in item:
+            fail(f"invalid --env '{item}'; expected KEY=VALUE")
+        key, value = item.split("=", 1)
+        env_dict[key] = value
+    try:
+        ids = HerdrClient(herdr_binary).workspace_create(
+            str(cwd), label=label, env=env_dict
+        )
+    except HerdrError as e:
+        fail(str(e))
+    with closing(get_conn(ctx)) as conn, conn:
+        require_agent(conn, agent)
+        conn.execute(
+            "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd)"
+            " VALUES (?, ?, ?, ?, ?)"
+            " ON CONFLICT(agent_id) DO UPDATE SET"
+            " workspace_id = excluded.workspace_id, tab_id = excluded.tab_id,"
+            " pane_id = excluded.pane_id, cwd = excluded.cwd",
+            (agent, ids["workspace_id"], ids["tab_id"], ids["pane_id"], str(cwd)),
+        )
+        log_event(conn, agent, "workspace.created", detail=ids["workspace_id"])
+    typer.echo(
+        f"workspace {ids['workspace_id']} registered for '{agent}'"
+        f" (pane {ids['pane_id']}, cwd {cwd})"
+    )
+
+
+@supervisor_app.command("run")
+def supervisor_run(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    poll_interval: float = typer.Option(5.0, "--poll-interval"),
+    once: bool = typer.Option(False, "--once", help="Run one iteration and exit"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    worker_command: str = typer.Option(
+        DEFAULT_WORKER_COMMAND, "--worker-command",
+        help="Template with {python} {db} {agent} {message} placeholders",
+    ),
+    lease: int = typer.Option(DEFAULT_LEASE_SECONDS, "--lease"),
+):
+    """Run the supervisor loop: heartbeat + launch workers in the herdr pane."""
+    try:
+        launched = run_supervisor(
+            get_db(ctx), agent,
+            herdr_binary=herdr_binary,
+            poll_interval=poll_interval,
+            once=once,
+            worker_command=worker_command,
+            lease_seconds=lease,
+        )
+    except (SupervisorError, HerdrError) as e:
+        fail(str(e))
+    if once:
+        typer.echo(f"launched: {launched}" if launched else "nothing to launch")
+
+
+@worker_app.command("run")
+def worker_run(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    message: int = typer.Option(..., "--message", help="Assign message id to execute"),
+    vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
+    lease: int = typer.Option(DEFAULT_LEASE_SECONDS, "--lease"),
+    heartbeat_interval: float = typer.Option(10.0, "--heartbeat-interval"),
+    max_turns: Optional[int] = typer.Option(None, "--max-turns"),
+):
+    """Execute an assign message with vibe (runs inside the workspace pane)."""
+    try:
+        result = run_worker(
+            get_db(ctx), agent, message,
+            vibe_binary=vibe_binary,
+            lease_seconds=lease,
+            heartbeat_interval=heartbeat_interval,
+            max_turns=max_turns,
+        )
+    except WorkerError as e:
+        fail(str(e))
+    typer.echo(
+        f"worker finished: result {result['result_id']},"
+        f" exit {result['exit_code']}, task {result['status']}"
+    )

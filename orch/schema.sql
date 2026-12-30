@@ -54,6 +54,15 @@ CREATE TABLE IF NOT EXISTS events (
     created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
+CREATE TABLE IF NOT EXISTS workspaces (
+    agent_id     TEXT PRIMARY KEY REFERENCES agents(id),
+    workspace_id TEXT NOT NULL,
+    tab_id       TEXT NOT NULL,
+    pane_id      TEXT NOT NULL,
+    cwd          TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (to_agent, status);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);

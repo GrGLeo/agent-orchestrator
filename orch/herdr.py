@@ -1,0 +1,59 @@
+import json
+import subprocess
+
+
+class HerdrError(RuntimeError):
+    pass
+
+
+class HerdrClient:
+    """Thin wrapper around the herdr CLI (JSON output)."""
+
+    def __init__(self, binary: str = "herdr"):
+        self.binary = binary
+
+    def _call(self, *args: str):
+        try:
+            proc = subprocess.run(
+                [self.binary, *args],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        except FileNotFoundError:
+            raise HerdrError(f"herdr binary '{self.binary}' not found")
+        if proc.returncode != 0:
+            raise HerdrError(
+                f"herdr {' '.join(args)} failed ({proc.returncode}):"
+                f" {proc.stderr.strip()}"
+            )
+        try:
+            return json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            raise HerdrError(
+                f"herdr {' '.join(args)} returned invalid JSON: {proc.stdout!r}"
+            )
+
+    def workspace_create(self, cwd: str, label: str | None = None,
+                         env: dict | None = None) -> dict:
+        args = ["workspace", "create", "--cwd", cwd, "--no-focus"]
+        if label:
+            args += ["--label", label]
+        for key, value in (env or {}).items():
+            args += ["--env", f"{key}={value}"]
+        data = self._call(*args)
+        try:
+            result = data["result"]
+            return {
+                "workspace_id": result["workspace"]["workspace_id"],
+                "tab_id": result["tab"]["tab_id"],
+                "pane_id": result["root_pane"]["pane_id"],
+            }
+        except KeyError:
+            raise HerdrError(f"unexpected workspace create response: {data!r}")
+
+    def pane_run(self, pane_id: str, command: str):
+        return self._call("pane", "run", pane_id, command)
+
+    def workspace_close(self, workspace_id: str):
+        return self._call("workspace", "close", workspace_id)

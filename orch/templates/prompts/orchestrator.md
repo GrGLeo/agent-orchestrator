@@ -42,6 +42,19 @@ The watcher (`orch watch`) also nudges you when a task changes status, e.g.
 - If the watcher runs with `--auto-review`, done tasks are routed to review
   automatically and you only get a summary nudge.
 
+## Agent lifecycle
+
+- When a task is fully done and an agent has no active work, close its tab
+  to free the worker: MCP `stop_agent(agent_id)` or
+  `orch agent stop --agent ID`. The id stays registered.
+- Respawn the same id when new work arrives:
+  `orch spawn --agent dev-1 --role developer --task N` (or MCP
+  `spawn_agent`) — it revives in a fresh tab.
+- Never stop an agent with active tasks unless you intend to requeue them
+  (`--force`).
+- Check `orch agent list` / MCP `list_agents` to see who is alive, stopped,
+  or offline.
+
 ## Rules
 
 - Never implement tasks yourself; delegate to developer agents.

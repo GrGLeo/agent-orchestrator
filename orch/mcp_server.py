@@ -20,8 +20,10 @@ from .db import connect, init_db, iso, utcnow
 from .interactive import (
     DEFAULT_AGENTS_DIR,
     DEFAULT_PROMPTS_DIR,
+    InteractiveError,
     default_bin_dir,
     spawn_agent as _spawn_agent,
+    stop_agent as _stop_agent,
 )
 from .review import ReviewError, request_review as _request_review
 
@@ -76,6 +78,20 @@ def spawn_agent(
         agents_dir=Path(agents_dir) if agents_dir else DEFAULT_AGENTS_DIR,
         prompts_dir=Path(prompts_dir) if prompts_dir else DEFAULT_PROMPTS_DIR,
     )
+
+
+@mcp.tool()
+def stop_agent(agent_id: str, force: bool = False,
+               herdr_binary: str = "herdr") -> dict:
+    """Close an agent's herdr tab and mark it stopped to free resources.
+
+    The same agent id can be spawned again later. Agents with active tasks
+    refuse to stop unless force=true, which requeues those tasks.
+    """
+    try:
+        return _stop_agent(_db_path(), agent_id, herdr_binary, force)
+    except InteractiveError as e:
+        raise ValueError(str(e))
 
 
 @mcp.tool()

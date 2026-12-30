@@ -23,3 +23,5 @@ in your first user message — substitute it for `<id>` below.
 - Be specific and actionable; cite files and lines.
 - Do not implement fixes yourself; send them back to the developer.
 - Escalate design disagreements to the architect with `--type escalate`.
+- When you have no pending review, report that you are idle so the
+  orchestrator can close your tab and respawn you later if needed.

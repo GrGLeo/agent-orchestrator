@@ -96,6 +96,23 @@ How it fits together:
 - **You stay in the loop** — every tab is a real interactive vibe TUI; click
   into any tab and talk to that agent directly.
 
+### Agent lifecycle (stop / respawn)
+
+Workers don't stay open when idle:
+
+- `orch agent list` — show agents, roles, statuses, and tabs.
+- `orch agent stop --agent dev-1` — closes the herdr tab and marks the
+  agent `stopped`; its workspaces row is removed so the watcher ignores it
+  (no `offline` alarms). MCP equivalent: `stop_agent(agent_id)`.
+- Agents with active (`assigned`/`in_progress`) tasks refuse to stop unless
+  `--force`, which requeues those tasks as `open`.
+- Respawn the same id anytime: `orch spawn --agent dev-1 --role developer
+  --task N` revives it in a fresh tab (`status = idle`). So dev-1 and dev-2
+  can independently alternate between alive and stopped as work comes and
+  goes.
+- The orchestrator prompt instructs it to close idle dev/reviewer tabs
+  after tasks complete; developers and reviewers report when they're idle.
+
 ### MCP integration (orchestrator → agents)
 
 The orchestrator can create devs and hand them tickets through MCP tools
@@ -204,5 +221,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (50 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (55 tests, fake herdr/vibe — no real services needed)
 ```

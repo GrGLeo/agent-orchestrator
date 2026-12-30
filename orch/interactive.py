@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import connect, init_db, iso
-from .herdr import HerdrClient
+from .herdr import HerdrClient, HerdrError
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 ROLES = ("orchestrator", "developer", "reviewer", "architect")
@@ -166,6 +166,11 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
                 " VALUES (?, ?, ?)",
                 (agent_id, role, iso(datetime.now(timezone.utc))),
             )
+            conn.execute(
+                "UPDATE agents SET status = 'idle', last_heartbeat = ?"
+                " WHERE id = ?",
+                (iso(datetime.now(timezone.utc)), agent_id),
+            )
         if task_id is None and prompt:
             title = prompt.strip().splitlines()[0][:100] or "Untitled task"
             with conn:
@@ -200,6 +205,10 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
                     (f"task-{task_id}", task_id, agent_id, task_body),
                 )
                 assign_message_id = cur.lastrowid
+                conn.execute(
+                    "UPDATE tasks SET assignee = ? WHERE id = ?",
+                    (agent_id, task_id),
+                )
                 _log_event(conn, agent_id, "task.assigned", task_id,
                            f"message {assign_message_id} (delivered in launch prompt)")
         command = build_launch_command(
@@ -217,6 +226,87 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
             "workspace_id": orch_ws["workspace_id"],
             "task_id": task_id,
             "assign_message_id": assign_message_id,
+        }
+    finally:
+        conn.close()
+
+
+def stop_agent(db_path, agent_id, herdr_binary="herdr", force=False) -> dict:
+    """Close an agent's herdr tab and mark it stopped.
+
+    Agents with active (assigned/in_progress) tasks refuse to stop unless
+    force=True, in which case those tasks are requeued. The workspaces row
+    is removed so the watcher stops polling the closed pane; the agent
+    registration remains and the same id can be spawned again later.
+    """
+    if agent_id == "orchestrator":
+        raise InteractiveError(
+            "the orchestrator tab is not stopped with this command;"
+            " close its workspace from herdr instead"
+        )
+    init_db(db_path)
+    conn = connect(db_path)
+    try:
+        agent = conn.execute(
+            "SELECT * FROM agents WHERE id = ?", (agent_id,)
+        ).fetchone()
+        if agent is None:
+            raise InteractiveError(f"unknown agent '{agent_id}'")
+        workspace = conn.execute(
+            "SELECT * FROM workspaces WHERE agent_id = ?", (agent_id,)
+        ).fetchone()
+        if workspace is None:
+            raise InteractiveError(
+                f"agent '{agent_id}' has no open tab (already stopped?)"
+            )
+        active = conn.execute(
+            "SELECT id, title FROM tasks WHERE assignee = ?"
+            " AND status IN ('assigned', 'in_progress') ORDER BY id",
+            (agent_id,),
+        ).fetchall()
+        if active and not force:
+            ids = [r["id"] for r in active]
+            raise InteractiveError(
+                f"agent '{agent_id}' has active tasks {ids}; stop anyway"
+                " and requeue them with --force"
+            )
+        client = HerdrClient(herdr_binary)
+        try:
+            client.tab_close(workspace["tab_id"])
+        except HerdrError:
+            if not force:
+                raise
+        requeued = []
+        with conn:
+            if force:
+                for task in active:
+                    conn.execute(
+                        "UPDATE tasks SET status = 'open', assignee = NULL,"
+                        " lease_expires = NULL WHERE id = ?",
+                        (task["id"],),
+                    )
+                    requeued.append(task["id"])
+                    _log_event(conn, agent_id, "task.requeued", task["id"],
+                               f"agent {agent_id} stopped")
+            conn.execute(
+                "UPDATE tasks SET assignee = NULL WHERE assignee = ?"
+                " AND status = 'open'",
+                (agent_id,),
+            )
+            conn.execute(
+                "UPDATE agents SET status = 'stopped' WHERE id = ?",
+                (agent_id,),
+            )
+            conn.execute(
+                "DELETE FROM workspaces WHERE agent_id = ?", (agent_id,)
+            )
+            _log_event(conn, agent_id, "agent.stopped",
+                       detail=f"tab {workspace['tab_id']} closed")
+        return {
+            "agent_id": agent_id,
+            "tab_id": workspace["tab_id"],
+            "status": "stopped",
+            "requeued_tasks": requeued,
         }
     finally:
         conn.close()

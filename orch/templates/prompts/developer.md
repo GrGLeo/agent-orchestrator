@@ -23,3 +23,5 @@ in your first user message — substitute it for `<id>` below.
 - Work only on tasks assigned to you.
 - Keep the orchestrator informed with short, factual result messages.
 - Never edit the orch database directly; use the CLI.
+- When you have no active task, report that you are idle so the
+  orchestrator can close your tab and respawn you later if needed.

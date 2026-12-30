@@ -29,6 +29,9 @@ if args[:2] == ["workspace", "create"]:
 elif args[:2] == ["tab", "create"]:
     log_line("tab create " + " ".join(args[2:]))
     print(json.dumps({"result": {"tab": {"tab_id": "w1:t2"}, "root_pane": {"pane_id": "w1:p2"}}}))
+elif args[:2] == ["tab", "close"]:
+    log_line("tab close " + args[2])
+    print(json.dumps({"result": {}}))
 elif args[:2] == ["pane", "run"]:
     log_line("pane run " + args[2] + " :: " + args[3])
     print(json.dumps({"result": {"pane_id": args[2]}}))
@@ -114,7 +117,7 @@ def test_mcp_lists_tools(db):
     assert {
         "spawn_agent", "create_task", "send_message", "read_inbox",
         "ack_message", "list_tasks", "set_task_status", "list_agents",
-        "request_review",
+        "request_review", "stop_agent",
     } <= names
 
 
@@ -229,6 +232,27 @@ def test_mcp_request_review(db):
 
     result, _ = call_tool("request_review", {"task_id": 99})
     assert result.isError
+
+
+def test_mcp_stop_agent(db, fake_herdr, templates, tmp_path):
+    register(db, "orchestrator", "orchestrator")
+    result = run_cli(db, "up", "--cwd", str(tmp_path),
+                     "--herdr-binary", fake_herdr["binary"],
+                     "--agents-dir", str(templates["agents"]),
+                     "--prompts-dir", str(templates["prompts"]))
+    assert result.exit_code == 0, output(result)
+    result = run_cli(db, "spawn", "--agent", "dev-1", "--role", "developer",
+                     "--herdr-binary", fake_herdr["binary"],
+                     "--agents-dir", str(templates["agents"]),
+                     "--prompts-dir", str(templates["prompts"]))
+    assert result.exit_code == 0, output(result)
+
+    result, payload = call_tool("stop_agent", {
+        "agent_id": "dev-1", "herdr_binary": fake_herdr["binary"],
+    })
+    assert not result.isError, payload
+    assert payload["status"] == "stopped"
+    assert "tab close w1:t2" in fake_herdr["log"].read_text()
 
 
 def test_mcp_install_config(db, tmp_path):

@@ -20,6 +20,7 @@ from .interactive import (
     check_templates,
     install_templates,
     spawn_agent,
+    stop_agent,
 )
 from .recovery import requeue_expired
 from .supervisor import (
@@ -537,6 +538,46 @@ def agent_install_templates(
     """Install vibe role templates into ~/.vibe/agents and ~/.vibe/prompts."""
     for line in install_templates(agents_dir, prompts_dir, force, auto_approve):
         typer.echo(line)
+
+
+@agent_app.command("stop")
+def agent_stop(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    force: bool = typer.Option(
+        False, "--force", help="Stop despite active tasks and requeue them",
+    ),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+):
+    """Close an agent's tab and mark it stopped (respawnable later)."""
+    try:
+        result = stop_agent(get_db(ctx), agent, herdr_binary, force)
+    except (InteractiveError, HerdrError) as e:
+        fail(str(e))
+    typer.echo(
+        f"agent '{agent}' stopped (tab {result['tab_id']} closed)"
+        + (f"; requeued tasks {result['requeued_tasks']}"
+           if result["requeued_tasks"] else "")
+    )
+
+
+@agent_app.command("list")
+def agent_list(ctx: typer.Context):
+    """List registered agents and their tabs."""
+    with closing(get_conn(ctx)) as conn:
+        rows = conn.execute(
+            "SELECT a.id, a.role, a.status, w.tab_id, w.pane_id"
+            " FROM agents a LEFT JOIN workspaces w ON w.agent_id = a.id"
+            " ORDER BY a.id"
+        ).fetchall()
+    if not rows:
+        typer.echo("no agents")
+        return
+    for r in rows:
+        typer.echo(
+            f"{r['id']:<20} {r['role']:<12} {r['status']:<10}"
+            f" tab={r['tab_id'] or '-'} pane={r['pane_id'] or '-'}"
+        )
 
 
 @task_app.command("set-status")

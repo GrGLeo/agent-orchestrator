@@ -171,12 +171,12 @@ def test_worker_posts_result_and_completes_task(db, fake_bins, tmp_path):
 
     result = run_worker(db, fake_bins)
     assert result.exit_code == 0, output(result)
-    assert "task done" in output(result)
+    assert "task implemented" in output(result)
 
     message = fetch_one(db, "SELECT * FROM messages WHERE id = 1")
     assert message["status"] == "done"
     task = fetch_one(db, "SELECT * FROM tasks WHERE id = 1")
-    assert task["status"] == "done"
+    assert task["status"] == "implemented"
     assert task["lease_expires"] > lease_before  # worker heartbeats extend the lease
 
     result_msg = fetch_one(db, "SELECT * FROM messages WHERE type = 'result'")

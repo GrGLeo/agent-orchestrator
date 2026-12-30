@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title         TEXT NOT NULL,
     spec          TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT 'open'
-                  CHECK (status IN ('open', 'assigned', 'in_progress', 'in_review', 'done', 'blocked')),
+                  CHECK (status IN ('open', 'assigned', 'in_progress', 'implemented', 'in_review', 'done', 'blocked')),
     assignee      TEXT REFERENCES agents(id),
     lease_expires TEXT,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))

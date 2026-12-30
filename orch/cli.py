@@ -52,6 +52,7 @@ class TaskStatus(str, Enum):
     open = "open"
     assigned = "assigned"
     in_progress = "in_progress"
+    implemented = "implemented"
     in_review = "in_review"
     done = "done"
     blocked = "blocked"
@@ -764,7 +765,7 @@ def watch(
     ),
     auto_review: bool = typer.Option(
         False, "--auto-review",
-        help="Automatically send done tasks to a reviewer (in_review + review.request)",
+        help="Automatically send implemented tasks to a reviewer (in_review + review.request)",
     ),
 ):
     """Autopilot: heartbeat panes, nudge on new mail and task changes."""

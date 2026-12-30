@@ -35,7 +35,7 @@ def request_review(conn, task_id, reviewer_id=None, requester="orchestrator",
         raise ReviewError(f"task {task_id} not found")
     reviewer = find_reviewer(conn, reviewer_id)
     text = body or (
-        f"Task {task_id} ({task['title']}) is ready for review"
+        f"Task {task_id} ({task['title']}) is implemented and ready for review"
         f" (assignee: {task['assignee'] or 'unknown'})."
     )
     cur = conn.execute(

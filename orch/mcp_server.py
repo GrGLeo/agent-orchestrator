@@ -31,7 +31,8 @@ MESSAGE_TYPES = (
     "assign", "result", "question", "answer",
     "review.request", "review.verdict", "escalate",
 )
-TASK_STATUSES = ("open", "assigned", "in_progress", "in_review", "done", "blocked")
+TASK_STATUSES = ("open", "assigned", "in_progress", "implemented",
+                 "in_review", "done", "blocked")
 
 mcp = FastMCP("agent-orchestrator")
 
@@ -232,7 +233,7 @@ def set_task_status(task_id: int, status: str,
 @mcp.tool()
 def request_review(task_id: int, reviewer_id: Optional[str] = None,
                    body: Optional[str] = None) -> dict:
-    """Send a done task to review: marks it in_review and sends a
+    """Send an implemented task to review: marks it in_review and sends a
     review.request message to a reviewer (auto-selected if omitted)."""
     conn = _connect()
     try:

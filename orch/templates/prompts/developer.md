@@ -11,10 +11,14 @@ in your first user message — substitute it for `<id>` below.
 - Read task details: `orch task list` and the assign message body.
 - Mark a task when you start: `orch task set-status --id N --status in_progress --actor <id>`.
 - Implement the task in the current working directory.
-- When finished, mark it: `orch task set-status --id N --status done --actor <id>`.
+- When the implementation is complete, mark it **implemented** (code-complete,
+  awaiting review — not final `done`):
+  `orch task set-status --id N --status implemented --actor <id>`.
   The watcher notifies the orchestrator automatically on status changes.
   Also post a short result message for context:
   `orch message send --from <id> --to orchestrator --type result --task N --body "Summary of changes"`.
+- If a reviewer requests changes, move the task back with
+  `orch task set-status --id N --status in_progress --actor <id>` and revise.
 - If blocked or unclear, send a question instead:
   `orch message send --from <id> --to orchestrator --type question --task N --body "..."`.
 

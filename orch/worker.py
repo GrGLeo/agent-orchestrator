@@ -99,7 +99,7 @@ def run_worker(db_path, agent_id, message_id, vibe_binary="vibe",
         exit_code = proc.returncode
 
         body = log_path.read_text()[-RESULT_BODY_LIMIT:]
-        status = "done" if exit_code == 0 else "blocked"
+        status = "implemented" if exit_code == 0 else "blocked"
         with conn:
             cur = conn.execute(
                 "INSERT INTO messages (thread_id, task_id, from_agent, to_agent,"

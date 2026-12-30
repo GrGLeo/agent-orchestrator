@@ -88,7 +88,8 @@ def _process_task_changes(conn, client, orch_pane, auto_review,
             )
             _log_event(conn, "watch", "watch.task_changed", task_id,
                        f"{change['from']} -> {change['to']}")
-        if auto_review and task["status"] == "done" and change["from"] != "done":
+        if (auto_review and task["status"] == "implemented"
+                and change["from"] != "implemented"):
             try:
                 review = request_review(conn, task_id)
                 reviews.append(review)

@@ -20,8 +20,9 @@ agent-to-agent RPC, full audit trail, restart-safe.
   `orch spawn`), MCP tools for the orchestrator, an autopilot watcher
   (`orch watch`), plus an optional headless supervisor mode; heartbeats,
   leases, crash recovery.
-- **M3 (current)** — Task-change notifications, autonomous done → review
-  routing (`--auto-review`, `request_review`), reviewer + architect loop.
+- **M3 (current)** — Task-change notifications, autonomous implemented →
+  review routing (`--auto-review`, `request_review`), reviewer + architect
+  loop, explicit `implemented` vs `done` statuses.
 - **M4** — `glab` integration: issue sync, MR creation, review comments.
 - **M5** — Hardening: dead-letter queue, retries, audit reporting.
 
@@ -176,12 +177,13 @@ to change that.
 - **Task-change notifications** — the watcher also polls the tasks table.
   First sight of a task only records a baseline; after that, any
   status/assignee change logs a `watch.task_changed` event and nudges the
-  orchestrator with the task id and transition (e.g. `in_progress -> done`),
-  so it can act without you.
-- **`--auto-review`** — on a transition to `done`, the watcher routes the
-  task to review itself: picks a reviewer, sends a `review.request` message,
-  moves the task to `in_review`, and the reviewer is nudged in the same
-  tick. If no reviewer exists, it only notifies the orchestrator.
+  orchestrator with the task id and transition (e.g. `in_progress ->
+  implemented`), so it can act without you.
+- **`--auto-review`** — on a transition to `implemented`, the watcher routes
+  the task to review itself: picks a reviewer, sends a `review.request`
+  message, moves the task to `in_review`, and the reviewer is nudged in the
+  same tick. If no reviewer exists, it only notifies the orchestrator. Final
+  `done` (approved) never triggers another review.
 - **Manual routing** — `orch task request-review --id N [--reviewer ID]` and
   the MCP tool `request_review(task_id, ...)` do the same routing on demand.
 - Limits: a nudge is just input — the agent still decides what to do, and
@@ -197,7 +199,7 @@ The headless execution path is still available for unattended work:
   `orch worker run` in the agent's herdr pane for pending `assign` messages.
 - **`orch worker run`** — runs `vibe -p ... --workdir <cwd> --trust --output
   json` for one assign message, heartbeats and extends the task lease, posts
-  a `result` message, marks the task `done`/`blocked`; full output in
+  a `result` message, marks the task `implemented`/`blocked`; full output in
   `<cwd>/.orch/*.log` (registered as artifacts).
 - **`orch task requeue`** — crash recovery: expired leases reopen the task
   and reset its assign message to `pending` so work is relaunched (also runs
@@ -205,7 +207,26 @@ The headless execution path is still available for unattended work:
   the worker may have started anyway; it is logged as
   `supervisor.launch_failed` and recovered through the lease.
 - **`orch init` is idempotent** — re-run it after upgrading to migrate an
-  existing database (M2 adds `workspaces`).
+  existing database (M2 adds `workspaces`; M3 rebuilds `tasks` to add the
+  `implemented` status). Existing rows are preserved; note that pre-M3
+  `done` tasks are treated as approved, so move any awaiting-review tasks
+  to `implemented` manually.
+
+## Task statuses
+
+| Status | Meaning |
+|---|---|
+| `open` | Created or requeued, waiting for work |
+| `assigned` | Claimed by a headless worker with a lease |
+| `in_progress` | Actively being implemented or revised |
+| `implemented` | **Code-complete, awaiting review** (dev marks this) |
+| `in_review` | Review requested / underway |
+| `done` | **Reviewed and approved** (final) |
+| `blocked` | Cannot proceed (manual or worker failure) |
+
+Typical flow: `open → in_progress → implemented → in_review → done`.
+Changes requested sends the task back to `in_progress`. Auto-review triggers
+only on `implemented`, never on final `done`.
 
 ## Design notes
 
@@ -221,5 +242,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (55 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (58 tests, fake herdr/vibe — no real services needed)
 ```

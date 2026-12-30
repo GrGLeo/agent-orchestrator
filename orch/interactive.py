@@ -102,9 +102,11 @@ def build_initial_prompt(agent_id, role, task_id=None, task_title=None,
         lines += ["", "Ticket:", task_body]
     lines += [
         "",
-        "Work on it in the current working directory. When done, run:"
-        f" orch task set-status --id {task_id} --status done --actor {agent_id}"
-        " and send a result message to the orchestrator.",
+        "Work on it in the current working directory. When the implementation"
+        " is complete, run:"
+        f" orch task set-status --id {task_id} --status implemented --actor {agent_id}"
+        " and send a result message to the orchestrator. 'implemented' means"
+        " code-complete and awaiting review; 'done' is only for approved work.",
         "For any other mail, check:"
         f" orch message inbox --agent {agent_id}",
     ]

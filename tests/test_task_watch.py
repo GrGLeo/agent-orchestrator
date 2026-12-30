@@ -120,18 +120,18 @@ def setup_dev_and_task(env):
 def test_task_done_notifies_orchestrator(env):
     setup_dev_and_task(env)
     run_cli(env["db"], "task", "set-status", "--id", "1",
-            "--status", "done", "--actor", "dev-1")
+            "--status", "implemented", "--actor", "dev-1")
 
     result = do_watch(env)
     assert len(result["task_changes"]) == 1
     change = result["task_changes"][0]
     assert change["task_id"] == 1
-    assert change["to"] == "done"
+    assert change["to"] == "implemented"
 
     log = env["log"].read_text()
     nudge = [l for l in log.splitlines() if "pane run w1:p1" in l and "Task 1" in l]
     assert nudge, "orchestrator pane was not nudged about the task change"
-    assert "done" in nudge[0]
+    assert "implemented" in nudge[0]
     event = fetch_one(env, "SELECT * FROM events WHERE action = 'watch.task_changed'")
     assert event["task_id"] == 1
 
@@ -141,7 +141,7 @@ def test_auto_review_routes_done_task_to_reviewer(env):
     do_spawn(env, "--agent", "rev-1", "--role", "reviewer")  # pane w1:p3
     do_watch(env)  # baseline for the reviewer too
     run_cli(env["db"], "task", "set-status", "--id", "1",
-            "--status", "done", "--actor", "dev-1")
+            "--status", "implemented", "--actor", "dev-1")
 
     result = do_watch(env, "--auto-review")
     assert len(result["reviews_requested"]) == 1
@@ -165,14 +165,38 @@ def test_auto_review_routes_done_task_to_reviewer(env):
 def test_auto_review_without_reviewer_only_notifies(env):
     setup_dev_and_task(env)
     run_cli(env["db"], "task", "set-status", "--id", "1",
-            "--status", "done", "--actor", "dev-1")
+            "--status", "implemented", "--actor", "dev-1")
 
     result = do_watch(env, "--auto-review")
     assert result["reviews_requested"] == []
     assert "review_error" in result["task_changes"][0]
     task = fetch_one(env, "SELECT * FROM tasks WHERE id = 1")
-    assert task["status"] == "done"  # not moved without a reviewer
+    assert task["status"] == "implemented"  # not moved without a reviewer
     assert "Task 1" in env["log"].read_text()
+
+
+def test_auto_review_does_not_retrigger_on_final_done(env):
+    setup_dev_and_task(env)
+    do_spawn(env, "--agent", "rev-1", "--role", "reviewer")
+    do_watch(env)
+    run_cli(env["db"], "task", "set-status", "--id", "1",
+            "--status", "implemented", "--actor", "dev-1")
+    result = do_watch(env, "--auto-review")
+    assert len(result["reviews_requested"]) == 1
+
+    # Reviewer approves: in_review -> done must NOT request another review.
+    run_cli(env["db"], "task", "set-status", "--id", "1",
+            "--status", "done", "--actor", "rev-1")
+    result = do_watch(env, "--auto-review")
+    assert result["reviews_requested"] == []
+    task = fetch_one(env, "SELECT * FROM tasks WHERE id = 1")
+    assert task["status"] == "done"
+    conn = connect(str(env["db"]))
+    count = conn.execute(
+        "SELECT COUNT(*) AS n FROM messages WHERE type = 'review.request'"
+    ).fetchone()["n"]
+    conn.close()
+    assert count == 1
 
 
 def test_request_review_cli(env):

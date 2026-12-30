@@ -16,11 +16,12 @@ agent-to-agent RPC, full audit trail, restart-safe.
 ## Milestones
 
 - **M1 (done)** — SQLite schema + `orch` message/task CLI, manual task flow.
-- **M2 (current)** — Interactive vibe agents in herdr workspaces (`orch up`,
+- **M2 (done)** — Interactive vibe agents in herdr workspaces (`orch up`,
   `orch spawn`), MCP tools for the orchestrator, an autopilot watcher
   (`orch watch`), plus an optional headless supervisor mode; heartbeats,
   leases, crash recovery.
-- **M3** — Reviewer + architect roles; full assign → implement → review loop.
+- **M3 (current)** — Task-change notifications, autonomous done → review
+  routing (`--auto-review`, `request_review`), reviewer + architect loop.
 - **M4** — `glab` integration: issue sync, MR creation, review comments.
 - **M5** — Hardening: dead-letter queue, retries, audit reporting.
 
@@ -140,6 +141,17 @@ uv run orch watch
   `result` prompts the orchestrator to keep the workflow moving.
 - Options: `--agents dev-1,rev-1` to limit scope, `--no-nudge-orchestrator`,
   `--once` for a single tick.
+- **Task-change notifications** — the watcher also polls the tasks table.
+  First sight of a task only records a baseline; after that, any
+  status/assignee change logs a `watch.task_changed` event and nudges the
+  orchestrator with the task id and transition (e.g. `in_progress -> done`),
+  so it can act without you.
+- **`--auto-review`** — on a transition to `done`, the watcher routes the
+  task to review itself: picks a reviewer, sends a `review.request` message,
+  moves the task to `in_review`, and the reviewer is nudged in the same
+  tick. If no reviewer exists, it only notifies the orchestrator.
+- **Manual routing** — `orch task request-review --id N [--reviewer ID]` and
+  the MCP tool `request_review(task_id, ...)` do the same routing on demand.
 - Limits: a nudge is just input — the agent still decides what to do, and
   without `--auto-approve` it may stop at tool approval prompts. The watcher
   does not auto-requeue interactive agents' tasks (that exists for headless
@@ -177,5 +189,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (34 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (48 tests, fake herdr/vibe — no real services needed)
 ```

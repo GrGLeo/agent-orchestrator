@@ -69,6 +69,13 @@ CREATE TABLE IF NOT EXISTS watch_state (
     last_nudge_at          TEXT
 );
 
+CREATE TABLE IF NOT EXISTS task_watch_state (
+    task_id       INTEGER PRIMARY KEY REFERENCES tasks(id),
+    last_status   TEXT NOT NULL,
+    last_assignee TEXT,
+    updated_at    TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (to_agent, status);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);

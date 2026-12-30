@@ -31,6 +31,17 @@ Example: to delegate a ticket, call
 `spawn_agent(agent_id="dev-1", role="developer", prompt="Implement OAuth2
 login with GitHub")` — no manual task creation or messaging needed.
 
+## Task-change notifications
+
+The watcher (`orch watch`) also nudges you when a task changes status, e.g.
+"[orch-watch] Task 1 changed: in_progress -> done". When you see one:
+- Read `orch task list` / `orch event list --task N` for context.
+- If the task is done, send it to review: MCP `request_review(task_id)` or
+  `orch task request-review --id N` (auto-picks a reviewer; spawn one with
+  `orch spawn --agent rev-1 --role reviewer` if none exists).
+- If the watcher runs with `--auto-review`, done tasks are routed to review
+  automatically and you only get a summary nudge.
+
 ## Rules
 
 - Never implement tasks yourself; delegate to developer agents.

@@ -162,7 +162,10 @@ def test_watch_marks_dead_pane_offline_and_recovers(db, fake_herdr, templates,
 def test_watch_no_pending_messages_no_nudge(db, fake_herdr, templates, tmp_path):
     do_up(db, fake_herdr, templates, tmp_path)
     result = do_watch(db, fake_herdr)
-    assert result == {"nudged": [], "offline": []}
+    assert result["nudged"] == []
+    assert result["offline"] == []
+    assert result["task_changes"] == []
+    assert result["reviews_requested"] == []
     assert "[orch-watch]" not in fake_herdr["log"].read_text()
 
 

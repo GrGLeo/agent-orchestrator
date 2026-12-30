@@ -14,6 +14,9 @@ in your first user message — substitute it for `<id>` below.
   `orch message send --from <id> --to dev-1 --type review.verdict --task N --body "Approved"`
   or `--body "Changes requested: ..."` with concrete, actionable findings.
 - Mark the task in review: `orch task set-status --id N --status in_review`.
+- When you approve, mark it done and inform the orchestrator:
+  `orch task set-status --id N --status done --actor <id>` plus a
+  `review.verdict` message with `--body "Approved"`.
 
 ## Rules
 

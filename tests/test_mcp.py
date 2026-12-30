@@ -114,6 +114,7 @@ def test_mcp_lists_tools(db):
     assert {
         "spawn_agent", "create_task", "send_message", "read_inbox",
         "ack_message", "list_tasks", "set_task_status", "list_agents",
+        "request_review",
     } <= names
 
 
@@ -204,6 +205,25 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
     assert "Implement OAuth2 login with GitHub" in message["body"]
     assert agent["role"] == "developer"
     assert "pane run w1:p2" in fake_herdr["log"].read_text()
+
+
+def test_mcp_request_review(db):
+    register(db, "orchestrator", "orchestrator")
+    register(db, "rev-1", "reviewer")
+    call_tool("create_task", {"title": "Implement login"})
+
+    result, payload = call_tool("request_review", {"task_id": 1})
+    assert not result.isError, payload
+    assert payload["reviewer_id"] == "rev-1"
+    assert payload["status"] == "in_review"
+
+    result, payload = call_tool("read_inbox", {"agent_id": "rev-1"})
+    assert payload["messages"][0]["type"] == "review.request"
+    result, payload = call_tool("list_tasks", {})
+    assert payload["tasks"][0]["status"] == "in_review"
+
+    result, _ = call_tool("request_review", {"task_id": 99})
+    assert result.isError
 
 
 def test_mcp_install_config(db, tmp_path):

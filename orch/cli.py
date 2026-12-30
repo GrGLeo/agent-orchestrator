@@ -640,6 +640,30 @@ def spawn(
     )
 
 
+@task_app.command("request-review")
+def task_request_review(
+    ctx: typer.Context,
+    id: int = typer.Option(..., "--id"),
+    reviewer: Optional[str] = typer.Option(None, "--reviewer"),
+    body: Optional[str] = typer.Option(None, "--body"),
+):
+    """Mark a task in_review and send a review.request to a reviewer."""
+    from .review import ReviewError, request_review
+
+    conn = get_conn(ctx)
+    try:
+        with conn:
+            result = request_review(conn, id, reviewer_id=reviewer, body=body)
+    except ReviewError as e:
+        fail(str(e))
+    finally:
+        conn.close()
+    typer.echo(
+        f"task {id} -> in_review; review requested from"
+        f" {result['reviewer_id']} (message {result['message_id']})"
+    )
+
+
 @mcp_app.command("serve")
 def mcp_serve():
     """Run the MCP server over stdio (used by vibe's [[mcp_servers]])."""
@@ -683,8 +707,12 @@ def watch(
         False, "--no-nudge-orchestrator",
         help="Heartbeat the orchestrator pane but don't nudge it",
     ),
+    auto_review: bool = typer.Option(
+        False, "--auto-review",
+        help="Automatically send done tasks to a reviewer (in_review + review.request)",
+    ),
 ):
-    """Autopilot: heartbeat interactive panes and nudge them on new mail."""
+    """Autopilot: heartbeat panes, nudge on new mail and task changes."""
     import json as jsonlib
 
     from .watch import WatchError, run_watch
@@ -695,6 +723,7 @@ def watch(
             get_db(ctx), interval=interval, once=once,
             herdr_binary=herdr_binary, only_agent_ids=agent_ids,
             nudge_orchestrator=not no_nudge_orchestrator,
+            auto_review=auto_review,
         )
     except WatchError as e:
         fail(str(e))

@@ -23,6 +23,7 @@ from .interactive import (
     default_bin_dir,
     spawn_agent as _spawn_agent,
 )
+from .review import ReviewError, request_review as _request_review
 
 MESSAGE_TYPES = (
     "assign", "result", "question", "answer",
@@ -206,6 +207,22 @@ def set_task_status(task_id: int, status: str,
                 (task_id, actor, status),
             )
         return f"task {task_id} -> {status}"
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def request_review(task_id: int, reviewer_id: Optional[str] = None,
+                   body: Optional[str] = None) -> dict:
+    """Send a done task to review: marks it in_review and sends a
+    review.request message to a reviewer (auto-selected if omitted)."""
+    conn = _connect()
+    try:
+        with conn:
+            return _request_review(conn, task_id, reviewer_id=reviewer_id,
+                                   body=body)
+    except ReviewError as e:
+        raise ValueError(str(e))
     finally:
         conn.close()
 

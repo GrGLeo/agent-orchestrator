@@ -16,13 +16,14 @@ agent-to-agent RPC, full audit trail, restart-safe.
 ## Milestones
 
 - **M1 (done)** — SQLite schema + `orch` message/task CLI, manual task flow.
-- **M2 (current)** — Spawn `vibe` CLI agents in herdr workspaces; heartbeats,
+- **M2 (current)** — Interactive vibe agents in herdr workspaces (`orch up`,
+  `orch spawn`), plus an optional headless supervisor mode; heartbeats,
   leases, crash recovery.
 - **M3** — Reviewer + architect roles; full assign → implement → review loop.
 - **M4** — `glab` integration: issue sync, MR creation, review comments.
 - **M5** — Hardening: dead-letter queue, retries, audit reporting.
 
-## M1 quickstart
+## M1 quickstart (manual CLI flow)
 
 Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/). The CLI is built
 with [Typer](https://typer.tiangolo.com/), tests run with
@@ -36,70 +37,75 @@ export ORCH_DB=orchestrator.db
 uv run orch init
 uv run orch agent register --id orchestrator --role orchestrator
 uv run orch agent register --id dev-1 --role developer
-
-# Orchestrator creates work (manually in M1, from GitLab issues in M4)
 uv run orch task create --title "Implement login" --spec "Add OAuth2 login"
-
-# Developer claims the oldest open task; an 'assign' message lands in its inbox
 uv run orch task claim --agent dev-1
 uv run orch message inbox --agent dev-1
-
-# Developer asks the orchestrator something (dev -> orchestrator)
 uv run orch message send --from dev-1 --to orchestrator --type question \
   --task 1 --body "Which OAuth2 provider?" --idempotency-key q1
-
-# Orchestrator reads and acknowledges
 uv run orch message inbox --agent orchestrator
 uv run orch message ack --id 2
-
-# Audit trail
 uv run orch event list --task 1
 ```
 
-## M2 quickstart (herdr + vibe)
+## M2 quickstart (interactive herdr cockpit)
 
 Requires [herdr](https://herdr.dev/tui/docs/quick-start/) installed and
-running, and the `vibe` CLI. `vibe` is driven through `herdr pane run` +
-its programmatic mode (`vibe -p ... --trust --output json`), because it is
-not one of the kinds supported by `herdr agent start`.
+running, and an authenticated `vibe` CLI.
 
 ```bash
-# One-time: give dev-1 a herdr workspace (creates workspace + root pane)
-uv run orch workspace create --agent dev-1 --cwd ~/code/my-project --label dev-1
+# One-time: install role templates into ~/.vibe/agents + ~/.vibe/prompts
+uv run orch agent install-templates
 
-# Long-running supervisor: heartbeats + launches workers in the herdr pane
-uv run orch supervisor run --agent dev-1
+export ORCH_DB="$PWD/orchestrator.db"   # absolute path — panes have other cwds
 
-# Orchestrator side: assign work (no manual claim needed in M2)
+# Create the herdr workspace; the first pane runs the interactive
+# orchestrator vibe TUI (click into it and type to it)
+uv run orch up --cwd ~/code/my-project
+herdr  # attach to the workspace
+
+# Spawn role panes — each is an interactive vibe session with its role
+# template. Run these yourself, or let the orchestrator agent run them.
 uv run orch task create --title "Implement login" --spec "Add OAuth2 login"
-uv run orch message send --from orchestrator --to dev-1 --type assign --task 1
-
-# The worker runs vibe in the pane, then posts a result message back
-uv run orch message inbox --agent orchestrator
-
-# Crash recovery: requeue tasks whose worker stopped heartbeating
-uv run orch task requeue
+uv run orch spawn --agent dev-1 --role developer --task 1
+uv run orch spawn --agent rev-1 --role reviewer
+uv run orch spawn --agent arch-1 --role architect
 ```
 
 How it fits together:
 
-- **`orch supervisor run`** — per-developer loop. Heartbeats the agent, polls
-  the SQLite inbox for pending `assign` messages, and launches
-  `orch worker run` inside the agent's herdr pane via `herdr pane run`.
-- **`orch worker run`** — executes one assign message: builds a prompt from
-  the task spec, runs `vibe -p ... --workdir <cwd> --trust --output json`,
-  heartbeats and extends the task lease while vibe runs, then posts a
-  `result` message to the sender and marks the task `done` (or `blocked` on
-  non-zero exit). Full vibe output is kept in `<cwd>/.orch/*.log` and
-  registered as an artifact.
-- **Crash recovery** — a live worker keeps its lease fresh. If a worker
-  dies, its lease expires and `orch task requeue` (also run automatically on
-  every `task claim`) reopens the task and resets its assign message to
-  `pending`, so the supervisor relaunches it. A failed `pane run` does *not*
-  trigger an immediate retry — the command may have started anyway — it is
-  logged as `supervisor.launch_failed` and recovered via the lease.
-- **`orch init` is idempotent** — re-run it after upgrading to add new
-  tables (M2 adds `workspaces`) to an existing database.
+- **`orch up`** — creates the herdr workspace, registers the orchestrator,
+  and launches `vibe --agent orchestrator` in the root pane. The pane shell
+  exports `ORCH_DB` and puts the `orch` CLI on PATH, so the agent coordinates
+  through SQLite from inside vibe.
+- **`orch spawn`** — splits a pane (`--direction right|down`, `--focus` to
+  steal focus), registers the agent, optionally sends it an `assign` message
+  (`--task N`), and launches `vibe --agent <role>` with your agent id in the
+  initial prompt.
+- **Role templates** — `orch/templates/agents/*.toml` +
+  `orch/templates/prompts/*.md`, installed into `~/.vibe/agents` and
+  `~/.vibe/prompts` by `orch agent install-templates`. They tell each role
+  which `orch` commands to use (`message inbox`, `message send`,
+  `task set-status`, …). Edit them and reinstall with `--force` to customize.
+- **You stay in the loop** — every pane is a real interactive vibe TUI; click
+  into any pane and talk to that agent directly.
+
+### Autonomous mode (optional)
+
+The headless execution path is still available for unattended work:
+
+- **`orch supervisor run --agent dev-1`** — heartbeat loop that launches
+  `orch worker run` in the agent's herdr pane for pending `assign` messages.
+- **`orch worker run`** — runs `vibe -p ... --workdir <cwd> --trust --output
+  json` for one assign message, heartbeats and extends the task lease, posts
+  a `result` message, marks the task `done`/`blocked`; full output in
+  `<cwd>/.orch/*.log` (registered as artifacts).
+- **`orch task requeue`** — crash recovery: expired leases reopen the task
+  and reset its assign message to `pending` so work is relaunched (also runs
+  on every `task claim`). A failed `pane run` does *not* retry immediately —
+  the worker may have started anyway; it is logged as
+  `supervisor.launch_failed` and recovered through the lease.
+- **`orch init` is idempotent** — re-run it after upgrading to migrate an
+  existing database (M2 adds `workspaces`).
 
 ## Design notes
 
@@ -115,5 +121,5 @@ How it fits together:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite
+uv run pytest  # run the test suite (25 tests, fake herdr/vibe — no real services needed)
 ```

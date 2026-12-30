@@ -24,7 +24,7 @@ dev = [
 include = ["orch*"]
 
 [tool.setuptools.package-data]
-orch = ["schema.sql"]
+orch = ["schema.sql", "templates/agents/*.toml", "templates/prompts/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

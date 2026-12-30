@@ -35,8 +35,9 @@ class HerdrClient:
             )
 
     def workspace_create(self, cwd: str, label: str | None = None,
-                         env: dict | None = None) -> dict:
-        args = ["workspace", "create", "--cwd", cwd, "--no-focus"]
+                         env: dict | None = None, focus: bool = False) -> dict:
+        args = ["workspace", "create", "--cwd", cwd,
+                "--focus" if focus else "--no-focus"]
         if label:
             args += ["--label", label]
         for key, value in (env or {}).items():
@@ -54,6 +55,19 @@ class HerdrClient:
 
     def pane_run(self, pane_id: str, command: str):
         return self._call("pane", "run", pane_id, command)
+
+    def pane_split(self, target_pane: str, direction: str = "right",
+                   cwd: str | None = None, focus: bool = False) -> dict:
+        args = ["pane", "split", target_pane, "--direction", direction,
+                "--focus" if focus else "--no-focus"]
+        if cwd:
+            args += ["--cwd", cwd]
+        data = self._call(*args)
+        try:
+            pane = data["result"]["pane"]
+            return {"pane_id": pane["pane_id"], "raw": data}
+        except KeyError:
+            raise HerdrError(f"unexpected pane split response: {data!r}")
 
     def workspace_close(self, workspace_id: str):
         return self._call("workspace", "close", workspace_id)

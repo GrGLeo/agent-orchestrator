@@ -1,0 +1,4 @@
+display_name = "Developer"
+description = "Implements assigned tasks and reports results via the orch CLI"
+safety = "neutral"
+system_prompt_id = "developer"

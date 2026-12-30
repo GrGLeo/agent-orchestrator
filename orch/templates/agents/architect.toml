@@ -1,0 +1,4 @@
+display_name = "Architect"
+description = "Design decisions, ADRs, and escalations via the orch CLI"
+safety = "safe"
+system_prompt_id = "architect"

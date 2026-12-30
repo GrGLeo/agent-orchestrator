@@ -11,6 +11,15 @@ import typer
 
 from .db import DEFAULT_LEASE_SECONDS, connect, init_db, iso, utcnow
 from .herdr import HerdrClient, HerdrError
+from .interactive import (
+    DEFAULT_AGENTS_DIR,
+    DEFAULT_PROMPTS_DIR,
+    InteractiveError,
+    build_initial_prompt,
+    build_launch_command,
+    check_templates,
+    install_templates,
+)
 from .recovery import requeue_expired
 from .supervisor import (
     DEFAULT_WORKER_COMMAND,
@@ -100,6 +109,17 @@ def log_event(conn, actor, action, task_id=None, detail=""):
     conn.execute(
         "INSERT INTO events (task_id, actor, action, detail) VALUES (?, ?, ?, ?)",
         (task_id, actor, action, detail),
+    )
+
+
+def upsert_workspace(conn, agent_id, workspace_id, tab_id, pane_id, cwd):
+    conn.execute(
+        "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(agent_id) DO UPDATE SET"
+        " workspace_id = excluded.workspace_id, tab_id = excluded.tab_id,"
+        " pane_id = excluded.pane_id, cwd = excluded.cwd",
+        (agent_id, workspace_id, tab_id, pane_id, cwd),
     )
 
 
@@ -493,4 +513,178 @@ def worker_run(
     typer.echo(
         f"worker finished: result {result['result_id']},"
         f" exit {result['exit_code']}, task {result['status']}"
+    )
+
+
+@agent_app.command("install-templates")
+def agent_install_templates(
+    agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
+    prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
+    force: bool = typer.Option(False, "--force", help="Overwrite existing files"),
+):
+    """Install vibe role templates into ~/.vibe/agents and ~/.vibe/prompts."""
+    for line in install_templates(agents_dir, prompts_dir, force):
+        typer.echo(line)
+
+
+@task_app.command("set-status")
+def task_set_status(
+    ctx: typer.Context,
+    id: int = typer.Option(..., "--id"),
+    status: TaskStatus = typer.Option(..., "--status"),
+    actor: str = typer.Option("orchestrator", "--actor"),
+):
+    """Set a task status (used by interactive agents)."""
+    with closing(get_conn(ctx)) as conn, conn:
+        row = conn.execute(
+            "UPDATE tasks SET status = ? WHERE id = ? RETURNING id",
+            (status.value, id),
+        ).fetchone()
+        if row is None:
+            fail(f"task {id} not found")
+        log_event(conn, actor, "task.status_changed", id, status.value)
+    typer.echo(f"task {id} -> {status.value}")
+
+
+@app.command()
+def up(
+    ctx: typer.Context,
+    cwd: Path = typer.Option(Path.cwd(), "--cwd", help="Project directory for the workspace"),
+    label: str = typer.Option("orchestrator", "--label"),
+    focus: bool = typer.Option(False, "--focus", help="Focus the new workspace"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing the orch CLI"),
+    agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
+    prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
+):
+    """Create the herdr workspace and start the interactive orchestrator TUI."""
+    try:
+        check_templates(agents_dir, prompts_dir, ["orchestrator"])
+    except InteractiveError as e:
+        fail(str(e))
+    init_db(get_db(ctx))
+    client = HerdrClient(herdr_binary)
+    conn = get_conn(ctx)
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO agents (id, role, last_heartbeat)"
+                " VALUES ('orchestrator', 'orchestrator', ?)",
+                (iso(utcnow()),),
+            )
+        try:
+            ids = client.workspace_create(str(cwd), label=label, focus=focus)
+        except HerdrError as e:
+            fail(str(e))
+        with conn:
+            upsert_workspace(conn, "orchestrator", ids["workspace_id"],
+                             ids["tab_id"], ids["pane_id"], str(cwd))
+            log_event(conn, "orchestrator", "workspace.created",
+                      detail=ids["workspace_id"])
+        command = build_launch_command(
+            get_db(ctx), "orchestrator", "orchestrator", cwd,
+            build_initial_prompt("orchestrator", "orchestrator"),
+            vibe_binary=vibe_binary, bin_dir=bin_dir,
+        )
+        try:
+            client.pane_run(ids["pane_id"], command)
+        except HerdrError as e:
+            fail(str(e))
+    finally:
+        conn.close()
+    typer.echo(
+        f"workspace {ids['workspace_id']} ready; orchestrator starting"
+        f" in pane {ids['pane_id']}"
+    )
+    typer.echo("Attach to it with: herdr")
+
+
+@app.command()
+def spawn(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent", help="New agent id"),
+    role: Role = typer.Option(..., "--role"),
+    task: Optional[int] = typer.Option(None, "--task", help="Task to assign on spawn"),
+    target_pane: Optional[str] = typer.Option(None, "--target-pane", help="Pane to split (default: orchestrator pane)"),
+    direction: str = typer.Option("right", "--direction", help="right or down"),
+    cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new pane (default: orchestrator cwd)"),
+    focus: bool = typer.Option(False, "--focus", help="Focus the new pane"),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+    vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
+    agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
+    prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
+):
+    """Split a pane and start an interactive vibe agent for a role."""
+    if direction not in ("right", "down"):
+        fail("--direction must be 'right' or 'down'")
+    if agent == "orchestrator":
+        fail("the orchestrator is started with 'orch up'")
+    try:
+        check_templates(agents_dir, prompts_dir, [role.value])
+    except InteractiveError as e:
+        fail(str(e))
+    client = HerdrClient(herdr_binary)
+    conn = get_conn(ctx)
+    try:
+        orch_ws = conn.execute(
+            "SELECT * FROM workspaces WHERE agent_id = 'orchestrator'"
+        ).fetchone()
+        if orch_ws is None:
+            fail("no orchestrator workspace; run 'orch up' first")
+        with conn:
+            existing = conn.execute(
+                "SELECT role FROM agents WHERE id = ?", (agent,)
+            ).fetchone()
+            if existing and existing["role"] != role.value:
+                fail(f"agent '{agent}' is already registered as"
+                     f" '{existing['role']}'")
+            conn.execute(
+                "INSERT OR IGNORE INTO agents (id, role, last_heartbeat)"
+                " VALUES (?, ?, ?)",
+                (agent, role.value, iso(utcnow())),
+            )
+        target = target_pane or orch_ws["pane_id"]
+        pane_cwd = str(cwd) if cwd else orch_ws["cwd"]
+        try:
+            split = client.pane_split(target, direction=direction,
+                                      cwd=pane_cwd, focus=focus)
+        except HerdrError as e:
+            fail(str(e))
+        new_pane = split["pane_id"]
+        task_title = None
+        with conn:
+            upsert_workspace(conn, agent, orch_ws["workspace_id"],
+                             orch_ws["tab_id"], new_pane, pane_cwd)
+            if task is not None:
+                task_row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (task,)
+                ).fetchone()
+                if task_row is None:
+                    fail(f"task {task} not found")
+                task_title = task_row["title"]
+                cur = conn.execute(
+                    "INSERT INTO messages (thread_id, task_id, from_agent,"
+                    " to_agent, type, body) VALUES (?, ?, 'orchestrator', ?,"
+                    " 'assign', ?)",
+                    (f"task-{task}", task, agent,
+                     task_row["spec"] or task_row["title"]),
+                )
+                log_event(conn, agent, "task.assigned", task,
+                          f"message {cur.lastrowid}")
+        command = build_launch_command(
+            get_db(ctx), agent, role.value, pane_cwd,
+            build_initial_prompt(agent, role.value, task, task_title),
+            vibe_binary=vibe_binary, bin_dir=bin_dir,
+        )
+        try:
+            client.pane_run(new_pane, command)
+        except HerdrError as e:
+            fail(str(e))
+    finally:
+        conn.close()
+    typer.echo(
+        f"agent '{agent}' ({role.value}) started in pane {new_pane}"
+        + (f" with task {task}" if task is not None else "")
     )

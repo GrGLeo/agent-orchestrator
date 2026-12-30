@@ -94,6 +94,11 @@ How it fits together:
   `~/.vibe/prompts` by `orch agent install-templates`. They tell each role
   which `orch` commands to use (`message inbox`, `message send`,
   `task set-status`, …). Edit them and reinstall with `--force` to customize.
+- **Developer file permissions** — `developer.toml` grants `write_file`,
+  `edit` (vibe 2.23+), and `search_replace` (legacy vibe) `permission =
+  "always"`, so creating and modifying files needs no approval. Bash, git,
+  and other tools keep their normal approval behavior. Reinstall with
+  `--force` and restart dev tabs to apply it.
 - **You stay in the loop** — every tab is a real interactive vibe TUI; click
   into any tab and talk to that agent directly.
 
@@ -160,7 +165,8 @@ uv run orch watch --auto-review
 `--auto-approve` maps to vibe's native `--auto-approve`/`--yolo` flag
 (verified on vibe 2.23.2): all tool calls are approved for that session.
 Existing sessions keep their old permissions — relaunch them with the flag
-to change that.
+to change that. If you only need unattended file edits, the developer
+template already allows them; full `--auto-approve` is optional.
 
 - Every `--interval` seconds (default 5), the watcher checks each agent pane
   with `herdr pane get`: live panes get a heartbeat (and are marked `idle`
@@ -242,5 +248,5 @@ only on `implemented`, never on final `done`.
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (58 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (59 tests, fake herdr/vibe — no real services needed)
 ```

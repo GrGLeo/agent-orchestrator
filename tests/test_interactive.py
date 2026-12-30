@@ -1,4 +1,5 @@
 import json
+import tomllib
 
 import pytest
 from typer.testing import CliRunner
@@ -120,6 +121,18 @@ def test_install_templates(tmp_path):
                      "--agents-dir", str(agents), "--prompts-dir", str(prompts),
                      "--force")
     assert "skipped" not in output(result)
+
+
+def test_developer_template_allows_file_writes_without_full_auto_approve(tmp_path):
+    agents = tmp_path / "agents"
+    prompts = tmp_path / "prompts"
+    install_templates(agents, prompts)
+    data = tomllib.loads((agents / "developer.toml").read_text())
+    assert data["tools"]["write_file"]["permission"] == "always"
+    assert data["tools"]["edit"]["permission"] == "always"
+    assert data["tools"]["search_replace"]["permission"] == "always"
+    assert "bypass_tool_permissions" not in data
+    assert "bash" not in data["tools"]
 
 
 def test_up_launches_interactive_orchestrator(db, fake_herdr, templates, tmp_path):

@@ -15,6 +15,23 @@ class InteractiveError(RuntimeError):
     pass
 
 
+def _with_auto_approve(content: str) -> str:
+    """Add a root-level key before the first TOML table header."""
+    lines = content.splitlines()
+    for index, line in enumerate(lines):
+        if line.startswith("["):
+            lines.insert(
+                index,
+                "bypass_tool_permissions = true"
+                "  # added by install-templates --auto-approve",
+            )
+            return "\n".join(lines) + "\n"
+    return content + (
+        "\nbypass_tool_permissions = true"
+        "  # added by install-templates --auto-approve\n"
+    )
+
+
 def install_templates(agents_dir: Path, prompts_dir: Path, force: bool = False,
                       auto_approve: bool = False) -> list[str]:
     """Copy role agent TOMLs and prompt Markdown files into vibe's dirs."""
@@ -31,10 +48,7 @@ def install_templates(agents_dir: Path, prompts_dir: Path, force: bool = False,
                 continue
             content = src.read_text()
             if auto_approve and suffix == ".toml":
-                content += (
-                    "\nbypass_tool_permissions = true"
-                    "  # added by install-templates --auto-approve\n"
-                )
+                content = _with_auto_approve(content)
             dst.write_text(content)
             installed.append(f"installed {dst}")
     return installed

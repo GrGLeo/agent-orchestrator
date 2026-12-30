@@ -203,11 +203,13 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
     conn.close()
     assert "Implement OAuth2 login with GitHub" in task["spec"]
     assert message["type"] == "assign"
+    assert message["status"] == "ack"  # delivered once, in the launch prompt
     assert "Implement OAuth2 login with GitHub" in message["body"]
     assert agent["role"] == "developer"
     log = fake_herdr["log"].read_text()
     assert "pane run w1:p2" in log
     assert "--auto-approve" in log
+    assert "Implement OAuth2 login with GitHub" in log  # ticket in prompt
 
 
 def test_mcp_request_review(db):

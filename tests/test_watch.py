@@ -114,6 +114,10 @@ def test_watch_nudges_each_message_once(db, fake_herdr, templates, tmp_path):
     run_cli(db, "task", "create", "--title", "Implement login")
     do_spawn(db, fake_herdr, templates,
              "--agent", "dev-1", "--role", "developer", "--task", "1")
+    # Spawn delivers the ticket in the launch prompt (assign = ack), so new
+    # mail must arrive separately to trigger a nudge.
+    run_cli(db, "message", "send", "--from", "orchestrator", "--to", "dev-1",
+            "--type", "question", "--task", "1", "--body", "Which provider?")
 
     result = do_watch(db, fake_herdr)
     assert result["nudged"] == ["dev-1"]
@@ -141,6 +145,8 @@ def test_watch_marks_dead_pane_offline_and_recovers(db, fake_herdr, templates,
     run_cli(db, "task", "create", "--title", "Implement login")
     do_spawn(db, fake_herdr, templates,
              "--agent", "dev-1", "--role", "developer", "--task", "1")
+    run_cli(db, "message", "send", "--from", "orchestrator", "--to", "dev-1",
+            "--type", "question", "--task", "1", "--body", "Which provider?")
 
     monkeypatch.setenv("FAKE_HERD_DEAD_PANES", "w1:p2")
     result = do_watch(db, fake_herdr)

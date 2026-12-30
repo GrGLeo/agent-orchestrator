@@ -82,17 +82,33 @@ def build_launch_command(db_path, agent_id, role, cwd, initial_prompt,
     return env + vibe
 
 
-def build_initial_prompt(agent_id, role, task_id=None, task_title=None) -> str:
+def build_initial_prompt(agent_id, role, task_id=None, task_title=None,
+                         task_body=None) -> str:
+    """Initial vibe prompt. A spawned task is delivered HERE, once: the
+    assign message is recorded as already delivered (ack), so neither the
+    inbox nor the watcher repeats the notification."""
+    if task_id is None:
+        return (
+            f"You are '{agent_id}', a {role} agent coordinated through the"
+            f" orch CLI. Start by reading your inbox:"
+            f" orch message inbox --agent {agent_id}"
+        )
     lines = [
         f"You are '{agent_id}', a {role} agent coordinated through the orch CLI.",
-        f"Start by reading your inbox: orch message inbox --agent {agent_id}",
+        f"Task {task_id}{f' ({task_title})' if task_title else ''}"
+        " has been assigned to you.",
     ]
-    if task_id is not None:
-        lines.append(
-            f"Task {task_id}{f' ({task_title})' if task_title else ''} has just"
-            " been assigned to you. Follow your role instructions to handle it."
-        )
-    return " ".join(lines)
+    if task_body:
+        lines += ["", "Ticket:", task_body]
+    lines += [
+        "",
+        "Work on it in the current working directory. When done, run:"
+        f" orch task set-status --id {task_id} --status done --actor {agent_id}"
+        " and send a result message to the orchestrator.",
+        "For any other mail, check:"
+        f" orch message inbox --agent {agent_id}",
+    ]
+    return "\n".join(lines)
 
 
 def _upsert_workspace(conn, agent_id, workspace_id, tab_id, pane_id, cwd):
@@ -164,6 +180,7 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
                                 label=label or agent_id, focus=focus)
         new_pane = tab["pane_id"]
         task_title = None
+        task_body = None
         assign_message_id = None
         with conn:
             _upsert_workspace(conn, agent_id, orch_ws["workspace_id"],
@@ -175,19 +192,19 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
                 if task_row is None:
                     raise InteractiveError(f"task {task_id} not found")
                 task_title = task_row["title"]
+                task_body = prompt or task_row["spec"] or task_row["title"]
                 cur = conn.execute(
                     "INSERT INTO messages (thread_id, task_id, from_agent,"
-                    " to_agent, type, body) VALUES (?, ?, 'orchestrator', ?,"
-                    " 'assign', ?)",
-                    (f"task-{task_id}", task_id, agent_id,
-                     prompt or task_row["spec"] or task_row["title"]),
+                    " to_agent, type, body, status) VALUES (?, ?, 'orchestrator',"
+                    " ?, 'assign', ?, 'ack')",
+                    (f"task-{task_id}", task_id, agent_id, task_body),
                 )
                 assign_message_id = cur.lastrowid
                 _log_event(conn, agent_id, "task.assigned", task_id,
-                           f"message {assign_message_id}")
+                           f"message {assign_message_id} (delivered in launch prompt)")
         command = build_launch_command(
             db_path, agent_id, role, pane_cwd,
-            build_initial_prompt(agent_id, role, task_id, task_title),
+            build_initial_prompt(agent_id, role, task_id, task_title, task_body),
             vibe_binary=vibe_binary, bin_dir=bin_dir,
             auto_approve=auto_approve,
         )

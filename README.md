@@ -83,6 +83,11 @@ How it fits together:
   it, `--focus` to switch to it), registers the agent, optionally sends it an
   `assign` message (`--task N` or `--prompt "ticket text"`), and launches
   `vibe --agent <role>` with your agent id in the initial prompt.
+- **Single delivery** — a spawned task's ticket is delivered **once**, in
+  the launch prompt (which now contains the full ticket text). Its `assign`
+  message is stored as `ack` (delivered), so neither the inbox nor the
+  watcher notifies about it again. Only *later* mail triggers inbox +
+  watcher nudges.
 - **Role templates** — `orch/templates/agents/*.toml` +
   `orch/templates/prompts/*.md`, installed into `~/.vibe/agents` and
   `~/.vibe/prompts` by `orch agent install-templates`. They tell each role

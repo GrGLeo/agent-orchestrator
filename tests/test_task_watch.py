@@ -113,7 +113,8 @@ def setup_dev_and_task(env):
     do_up(env)
     run_cli(env["db"], "task", "create", "--title", "Implement login")
     do_spawn(env, "--agent", "dev-1", "--role", "developer", "--task", "1")
-    do_watch(env)  # baseline: records task state, nudges dev about the assign
+    do_watch(env)  # baseline: records task state (spawn ticket was delivered
+    # in the launch prompt, so there is no inbox nudge for it)
 
 
 def test_task_done_notifies_orchestrator(env):

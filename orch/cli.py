@@ -662,9 +662,11 @@ def mcp_install(
     from .mcp_server import install_mcp_config
 
     try:
-        block = install_mcp_config(config_file, get_db(ctx), bin_dir)
+        block, notes = install_mcp_config(config_file, get_db(ctx), bin_dir)
     except ValueError as e:
         fail(str(e))
+    for note in notes:
+        typer.echo(f"note: {note}")
     typer.echo(f"wrote MCP config to {config_file}:\n{block}")
     typer.echo("Restart vibe to load the agent-orchestrator MCP tools.")
 

@@ -233,13 +233,28 @@ def test_mcp_install_refuses_table_format_mcp_servers(db, tmp_path):
     assert config.read_text() == original  # untouched
 
 
-def test_mcp_install_refuses_inline_mcp_servers_key(db, tmp_path):
+def test_mcp_install_replaces_empty_inline_mcp_servers_key(db, tmp_path):
     config = tmp_path / "config.toml"
-    original = 'mcp_servers = []\nactive_model = "devstral"\n'
+    config.write_text('mcp_servers = []\nactive_model = "devstral"\n')
+    result = run_cli(db, "mcp", "install", "--config-file", str(config))
+    assert result.exit_code == 0, output(result)
+    assert "removed empty inline" in output(result)
+    text = config.read_text()
+    assert "mcp_servers = []" not in text
+    assert "[[mcp_servers]]" in text
+    assert 'active_model = "devstral"' in text
+    import tomllib
+    tomllib.loads(text)  # valid TOML
+
+
+def test_mcp_install_refuses_nonempty_inline_mcp_servers_key(db, tmp_path):
+    config = tmp_path / "config.toml"
+    original = ('mcp_servers = [{name = "other", transport = "stdio",'
+                ' command = "other"}]\n')
     config.write_text(original)
     result = run_cli(db, "mcp", "install", "--config-file", str(config))
     assert result.exit_code != 0
-    assert "inline key" in output(result)
+    assert "non-empty inline" in output(result)
     assert config.read_text() == original
 
 

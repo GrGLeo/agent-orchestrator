@@ -243,26 +243,42 @@ def mcp_config_block(db_path: str, bin_dir: Optional[Path] = None) -> str:
 
 
 def install_mcp_config(config_path: Path, db_path: str,
-                       bin_dir: Optional[Path] = None) -> str:
+                       bin_dir: Optional[Path] = None) -> tuple[str, list[str]]:
     """Write or replace the managed [[mcp_servers]] block in vibe's config.
 
-    Refuses to touch configs whose mcp_servers uses another format, and
-    validates the result with tomllib before writing (restoring the
-    original on any error).
+    Returns (block, notes). An empty inline 'mcp_servers = []' key is
+    removed automatically (with a note); other conflicting formats are
+    refused. The result is validated with tomllib before writing, and the
+    original file is left untouched on any error.
     """
     original = config_path.read_text() if config_path.exists() else ""
     text = re.sub(
         rf"\n?{re.escape(CONFIG_BEGIN)}\n.*?{re.escape(CONFIG_END)}\n?",
         "\n", original, flags=re.S,
     )
+    notes = []
     if re.search(r"(?m)^\s*mcp_servers\s*=", text):
-        raise ValueError(
-            f"{config_path} already defines 'mcp_servers' as an inline key"
-            " (mcp_servers = ...). TOML forbids combining that with"
-            " [[mcp_servers]] blocks, so nothing was written. Remove the"
-            " inline key (or merge your servers into it manually) and"
-            " re-run 'orch mcp install'."
-        )
+        try:
+            inline_data = tomllib.loads(text)
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(
+                f"existing config {config_path} is invalid TOML: {e}"
+            )
+        if inline_data.get("mcp_servers") == []:
+            # An empty inline key conflicts with [[mcp_servers]] blocks;
+            # dropping it is safe because it defines no servers.
+            text = re.sub(r"(?m)^\s*mcp_servers\s*=\s*\[\]\s*\n?", "", text)
+            notes.append(
+                "removed empty inline 'mcp_servers = []' key (TOML forbids"
+                " combining it with [[mcp_servers]] blocks)"
+            )
+        else:
+            raise ValueError(
+                f"{config_path} defines 'mcp_servers' as a non-empty inline"
+                " key. TOML forbids combining that with [[mcp_servers]]"
+                " blocks, so nothing was written. Merge your servers into"
+                " array-of-tables form manually and re-run the installer."
+            )
     if re.search(r"(?m)^\s*\[mcp_servers\]", text):
         raise ValueError(
             f"{config_path} defines '[mcp_servers]' as a table, not an"
@@ -294,7 +310,7 @@ def install_mcp_config(config_path: Path, db_path: str,
         )
     config_path.parent.mkdir(parents=True, exist_ok=True)
     config_path.write_text(new_text)
-    return block
+    return block, notes
 
 
 def main():

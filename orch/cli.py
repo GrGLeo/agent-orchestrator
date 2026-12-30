@@ -19,6 +19,7 @@ from .interactive import (
     build_launch_command,
     check_templates,
     install_templates,
+    spawn_agent,
 )
 from .recovery import requeue_expired
 from .supervisor import (
@@ -66,6 +67,7 @@ event_app = typer.Typer(help="Inspect the audit log", no_args_is_help=True)
 workspace_app = typer.Typer(help="Manage herdr workspaces", no_args_is_help=True)
 supervisor_app = typer.Typer(help="Run agent supervisors", no_args_is_help=True)
 worker_app = typer.Typer(help="Run workers inside workspaces", no_args_is_help=True)
+mcp_app = typer.Typer(help="MCP server for vibe agents", no_args_is_help=True)
 app.add_typer(agent_app, name="agent")
 app.add_typer(task_app, name="task")
 app.add_typer(message_app, name="message")
@@ -73,6 +75,7 @@ app.add_typer(event_app, name="event")
 app.add_typer(workspace_app, name="workspace")
 app.add_typer(supervisor_app, name="supervisor")
 app.add_typer(worker_app, name="worker")
+app.add_typer(mcp_app, name="mcp")
 
 
 def fail(message):
@@ -606,6 +609,7 @@ def spawn(
     agent: str = typer.Option(..., "--agent", help="New agent id"),
     role: Role = typer.Option(..., "--role"),
     task: Optional[int] = typer.Option(None, "--task", help="Task to assign on spawn"),
+    prompt: Optional[str] = typer.Option(None, "--prompt", help="Ticket text; creates a task if --task is omitted"),
     target_pane: Optional[str] = typer.Option(None, "--target-pane", help="Pane to split (default: orchestrator pane)"),
     direction: str = typer.Option("right", "--direction", help="right or down"),
     cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new pane (default: orchestrator cwd)"),
@@ -617,74 +621,42 @@ def spawn(
     prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
 ):
     """Split a pane and start an interactive vibe agent for a role."""
-    if direction not in ("right", "down"):
-        fail("--direction must be 'right' or 'down'")
-    if agent == "orchestrator":
-        fail("the orchestrator is started with 'orch up'")
     try:
-        check_templates(agents_dir, prompts_dir, [role.value])
-    except InteractiveError as e:
-        fail(str(e))
-    client = HerdrClient(herdr_binary)
-    conn = get_conn(ctx)
-    try:
-        orch_ws = conn.execute(
-            "SELECT * FROM workspaces WHERE agent_id = 'orchestrator'"
-        ).fetchone()
-        if orch_ws is None:
-            fail("no orchestrator workspace; run 'orch up' first")
-        with conn:
-            existing = conn.execute(
-                "SELECT role FROM agents WHERE id = ?", (agent,)
-            ).fetchone()
-            if existing and existing["role"] != role.value:
-                fail(f"agent '{agent}' is already registered as"
-                     f" '{existing['role']}'")
-            conn.execute(
-                "INSERT OR IGNORE INTO agents (id, role, last_heartbeat)"
-                " VALUES (?, ?, ?)",
-                (agent, role.value, iso(utcnow())),
-            )
-        target = target_pane or orch_ws["pane_id"]
-        pane_cwd = str(cwd) if cwd else orch_ws["cwd"]
-        try:
-            split = client.pane_split(target, direction=direction,
-                                      cwd=pane_cwd, focus=focus)
-        except HerdrError as e:
-            fail(str(e))
-        new_pane = split["pane_id"]
-        task_title = None
-        with conn:
-            upsert_workspace(conn, agent, orch_ws["workspace_id"],
-                             orch_ws["tab_id"], new_pane, pane_cwd)
-            if task is not None:
-                task_row = conn.execute(
-                    "SELECT * FROM tasks WHERE id = ?", (task,)
-                ).fetchone()
-                if task_row is None:
-                    fail(f"task {task} not found")
-                task_title = task_row["title"]
-                cur = conn.execute(
-                    "INSERT INTO messages (thread_id, task_id, from_agent,"
-                    " to_agent, type, body) VALUES (?, ?, 'orchestrator', ?,"
-                    " 'assign', ?)",
-                    (f"task-{task}", task, agent,
-                     task_row["spec"] or task_row["title"]),
-                )
-                log_event(conn, agent, "task.assigned", task,
-                          f"message {cur.lastrowid}")
-        command = build_launch_command(
-            get_db(ctx), agent, role.value, pane_cwd,
-            build_initial_prompt(agent, role.value, task, task_title),
-            vibe_binary=vibe_binary, bin_dir=bin_dir,
+        result = spawn_agent(
+            get_db(ctx), agent, role.value, task_id=task, prompt=prompt,
+            target_pane=target_pane, direction=direction, cwd=cwd, focus=focus,
+            herdr_binary=herdr_binary, vibe_binary=vibe_binary,
+            bin_dir=bin_dir, agents_dir=agents_dir, prompts_dir=prompts_dir,
         )
-        try:
-            client.pane_run(new_pane, command)
-        except HerdrError as e:
-            fail(str(e))
-    finally:
-        conn.close()
+    except (InteractiveError, HerdrError) as e:
+        fail(str(e))
     typer.echo(
-        f"agent '{agent}' ({role.value}) started in pane {new_pane}"
-        + (f" with task {task}" if task is not None else "")
+        f"agent '{result['agent_id']}' ({result['role']}) started in pane"
+        f" {result['pane_id']}"
+        + (f" with task {result['task_id']}" if result["task_id"] is not None else "")
     )
+
+
+@mcp_app.command("serve")
+def mcp_serve():
+    """Run the MCP server over stdio (used by vibe's [[mcp_servers]])."""
+    from .mcp_server import main as mcp_main
+
+    mcp_main()
+
+
+@mcp_app.command("install")
+def mcp_install(
+    ctx: typer.Context,
+    config_file: Path = typer.Option(
+        Path.home() / ".vibe" / "config.toml", "--config-file",
+        help="vibe config file to update",
+    ),
+    bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
+):
+    """Register the agent-orchestrator MCP server in vibe's config.toml."""
+    from .mcp_server import install_mcp_config
+
+    block = install_mcp_config(config_file, get_db(ctx), bin_dir)
+    typer.echo(f"wrote MCP config to {config_file}:\n{block}")
+    typer.echo("Restart vibe to load the agent-orchestrator MCP tools.")

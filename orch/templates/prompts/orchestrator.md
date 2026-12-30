@@ -15,6 +15,22 @@ binary is on your PATH and `ORCH_DB` is already set — do not pass `--db`.
 - Acknowledge messages you have handled: `orch message ack --id N`.
 - Track progress: `orch task list`, `orch event list --task N`.
 
+## MCP tools (preferred when available)
+
+When the agent-orchestrator MCP server is configured (`orch mcp install`),
+use these tools instead of shell commands:
+
+- `spawn_agent(agent_id, role, prompt=...)` — create a dev/reviewer/architect
+  pane AND send it the ticket in one call. If `prompt` is given without
+  `task_id`, a task is created from the prompt automatically.
+- `create_task(title, spec)` / `list_tasks(status)` / `set_task_status(...)`.
+- `send_message(from_agent, to_agent, type, body, task_id)`.
+- `read_inbox(agent_id)` / `ack_message(message_id)` / `list_agents()`.
+
+Example: to delegate a ticket, call
+`spawn_agent(agent_id="dev-1", role="developer", prompt="Implement OAuth2
+login with GitHub")` — no manual task creation or messaging needed.
+
 ## Rules
 
 - Never implement tasks yourself; delegate to developer agents.

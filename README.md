@@ -89,6 +89,30 @@ How it fits together:
 - **You stay in the loop** — every pane is a real interactive vibe TUI; click
   into any pane and talk to that agent directly.
 
+### MCP integration (orchestrator → agents)
+
+The orchestrator can create devs and hand them tickets through MCP tools
+instead of shell commands:
+
+```bash
+uv run orch mcp install   # writes a [[mcp_servers]] block to ~/.vibe/config.toml
+# restart vibe (or re-run orch up) to load the tools
+```
+
+The stdio server (`orch mcp serve`) exposes: `spawn_agent`, `create_task`,
+`send_message`, `read_inbox`, `ack_message`, `list_tasks`,
+`set_task_status`, `list_agents`. Example orchestrator call:
+
+```
+spawn_agent(agent_id="dev-1", role="developer",
+            prompt="Implement OAuth2 login with GitHub")
+```
+
+This single call creates the task from the prompt, splits a herdr pane,
+launches the interactive developer vibe, and sends the assign message.
+List tools return wrapped objects (`{"tasks": [...]}`, `{"messages": [...]}`,
+`{"agents": [...]}`). The MCP SDK is pinned to `mcp>=1.2,<2` (v1 FastMCP API).
+
 ### Autonomous mode (optional)
 
 The headless execution path is still available for unattended work:
@@ -121,5 +145,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (25 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (30 tests, fake herdr/vibe — no real services needed)
 ```

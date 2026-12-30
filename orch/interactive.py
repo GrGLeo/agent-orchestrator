@@ -1,5 +1,9 @@
 import shlex
+from datetime import datetime, timezone
 from pathlib import Path
+
+from .db import connect, init_db, iso
+from .herdr import HerdrClient
 
 TEMPLATES_DIR = Path(__file__).with_name("templates")
 ROLES = ("orchestrator", "developer", "reviewer", "architect")
@@ -79,3 +83,114 @@ def build_initial_prompt(agent_id, role, task_id=None, task_title=None) -> str:
             " been assigned to you. Follow your role instructions to handle it."
         )
     return " ".join(lines)
+
+
+def _upsert_workspace(conn, agent_id, workspace_id, tab_id, pane_id, cwd):
+    conn.execute(
+        "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd)"
+        " VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT(agent_id) DO UPDATE SET"
+        " workspace_id = excluded.workspace_id, tab_id = excluded.tab_id,"
+        " pane_id = excluded.pane_id, cwd = excluded.cwd",
+        (agent_id, workspace_id, tab_id, pane_id, cwd),
+    )
+
+
+def _log_event(conn, actor, action, task_id=None, detail=""):
+    conn.execute(
+        "INSERT INTO events (task_id, actor, action, detail) VALUES (?, ?, ?, ?)",
+        (task_id, actor, action, detail),
+    )
+
+
+def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
+                target_pane=None, direction="right", cwd=None, focus=False,
+                herdr_binary="herdr", vibe_binary="vibe", bin_dir=None,
+                agents_dir=DEFAULT_AGENTS_DIR,
+                prompts_dir=DEFAULT_PROMPTS_DIR) -> dict:
+    """Split a pane, register an agent, assign work, launch interactive vibe.
+
+    If `prompt` is given without `task_id`, a task is created from it first,
+    so a single call can create a dev and hand it a ticket.
+    """
+    if role not in ROLES:
+        raise InteractiveError(f"unknown role '{role}'; expected one of {ROLES}")
+    if role == "orchestrator":
+        raise InteractiveError("the orchestrator is started with 'orch up'")
+    if direction not in ("right", "down"):
+        raise InteractiveError("direction must be 'right' or 'down'")
+    check_templates(Path(agents_dir), Path(prompts_dir), [role])
+    init_db(db_path)
+    client = HerdrClient(herdr_binary)
+    conn = connect(db_path)
+    try:
+        orch_ws = conn.execute(
+            "SELECT * FROM workspaces WHERE agent_id = 'orchestrator'"
+        ).fetchone()
+        if orch_ws is None:
+            raise InteractiveError("no orchestrator workspace; run 'orch up' first")
+        with conn:
+            existing = conn.execute(
+                "SELECT role FROM agents WHERE id = ?", (agent_id,)
+            ).fetchone()
+            if existing and existing["role"] != role:
+                raise InteractiveError(
+                    f"agent '{agent_id}' is already registered as '{existing['role']}'"
+                )
+            conn.execute(
+                "INSERT OR IGNORE INTO agents (id, role, last_heartbeat)"
+                " VALUES (?, ?, ?)",
+                (agent_id, role, iso(datetime.now(timezone.utc))),
+            )
+        if task_id is None and prompt:
+            title = prompt.strip().splitlines()[0][:100] or "Untitled task"
+            with conn:
+                cur = conn.execute(
+                    "INSERT INTO tasks (title, spec) VALUES (?, ?)",
+                    (title, prompt),
+                )
+                task_id = cur.lastrowid
+                _log_event(conn, "orchestrator", "task.created", task_id, title)
+        target = target_pane or orch_ws["pane_id"]
+        pane_cwd = str(cwd) if cwd else orch_ws["cwd"]
+        split = client.pane_split(target, direction=direction,
+                                  cwd=pane_cwd, focus=focus)
+        new_pane = split["pane_id"]
+        task_title = None
+        assign_message_id = None
+        with conn:
+            _upsert_workspace(conn, agent_id, orch_ws["workspace_id"],
+                              orch_ws["tab_id"], new_pane, pane_cwd)
+            if task_id is not None:
+                task_row = conn.execute(
+                    "SELECT * FROM tasks WHERE id = ?", (task_id,)
+                ).fetchone()
+                if task_row is None:
+                    raise InteractiveError(f"task {task_id} not found")
+                task_title = task_row["title"]
+                cur = conn.execute(
+                    "INSERT INTO messages (thread_id, task_id, from_agent,"
+                    " to_agent, type, body) VALUES (?, ?, 'orchestrator', ?,"
+                    " 'assign', ?)",
+                    (f"task-{task_id}", task_id, agent_id,
+                     prompt or task_row["spec"] or task_row["title"]),
+                )
+                assign_message_id = cur.lastrowid
+                _log_event(conn, agent_id, "task.assigned", task_id,
+                           f"message {assign_message_id}")
+        command = build_launch_command(
+            db_path, agent_id, role, pane_cwd,
+            build_initial_prompt(agent_id, role, task_id, task_title),
+            vibe_binary=vibe_binary, bin_dir=bin_dir,
+        )
+        client.pane_run(new_pane, command)
+        return {
+            "agent_id": agent_id,
+            "role": role,
+            "pane_id": new_pane,
+            "workspace_id": orch_ws["workspace_id"],
+            "task_id": task_id,
+            "assign_message_id": assign_message_id,
+        }
+    finally:
+        conn.close()

@@ -111,11 +111,11 @@ def _log_event(conn, actor, action, task_id=None, detail=""):
 
 
 def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
-                target_pane=None, direction="right", cwd=None, focus=False,
+                cwd=None, focus=False, label=None,
                 herdr_binary="herdr", vibe_binary="vibe", bin_dir=None,
                 agents_dir=DEFAULT_AGENTS_DIR,
                 prompts_dir=DEFAULT_PROMPTS_DIR) -> dict:
-    """Split a pane, register an agent, assign work, launch interactive vibe.
+    """Open a new tab, register an agent, assign work, launch interactive vibe.
 
     If `prompt` is given without `task_id`, a task is created from it first,
     so a single call can create a dev and hand it a ticket.
@@ -124,8 +124,6 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
         raise InteractiveError(f"unknown role '{role}'; expected one of {ROLES}")
     if role == "orchestrator":
         raise InteractiveError("the orchestrator is started with 'orch up'")
-    if direction not in ("right", "down"):
-        raise InteractiveError("direction must be 'right' or 'down'")
     check_templates(Path(agents_dir), Path(prompts_dir), [role])
     init_db(db_path)
     client = HerdrClient(herdr_binary)
@@ -158,16 +156,15 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
                 )
                 task_id = cur.lastrowid
                 _log_event(conn, "orchestrator", "task.created", task_id, title)
-        target = target_pane or orch_ws["pane_id"]
         pane_cwd = str(cwd) if cwd else orch_ws["cwd"]
-        split = client.pane_split(target, direction=direction,
-                                  cwd=pane_cwd, focus=focus)
-        new_pane = split["pane_id"]
+        tab = client.tab_create(orch_ws["workspace_id"], cwd=pane_cwd,
+                                label=label or agent_id, focus=focus)
+        new_pane = tab["pane_id"]
         task_title = None
         assign_message_id = None
         with conn:
             _upsert_workspace(conn, agent_id, orch_ws["workspace_id"],
-                              orch_ws["tab_id"], new_pane, pane_cwd)
+                              tab["tab_id"], new_pane, pane_cwd)
             if task_id is not None:
                 task_row = conn.execute(
                     "SELECT * FROM tasks WHERE id = ?", (task_id,)
@@ -195,6 +192,7 @@ def spawn_agent(db_path, agent_id, role, task_id=None, prompt=None,
             "agent_id": agent_id,
             "role": role,
             "pane_id": new_pane,
+            "tab_id": tab["tab_id"],
             "workspace_id": orch_ws["workspace_id"],
             "task_id": task_id,
             "assign_message_id": assign_message_id,

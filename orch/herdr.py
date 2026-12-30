@@ -77,5 +77,23 @@ class HerdrClient:
     def pane_get(self, pane_id: str):
         return self._call("pane", "get", pane_id)
 
+    def tab_create(self, workspace_id: str, cwd: str | None = None,
+                   label: str | None = None, focus: bool = False) -> dict:
+        args = ["tab", "create", "--workspace", workspace_id,
+                "--focus" if focus else "--no-focus"]
+        if cwd:
+            args += ["--cwd", cwd]
+        if label:
+            args += ["--label", label]
+        data = self._call(*args)
+        try:
+            result = data["result"]
+            return {
+                "tab_id": result["tab"]["tab_id"],
+                "pane_id": result["root_pane"]["pane_id"],
+            }
+        except KeyError:
+            raise HerdrError(f"unexpected tab create response: {data!r}")
+
     def workspace_close(self, workspace_id: str):
         return self._call("workspace", "close", workspace_id)

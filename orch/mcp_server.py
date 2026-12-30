@@ -52,23 +52,23 @@ def spawn_agent(
     role: str = "developer",
     task_id: Optional[int] = None,
     prompt: Optional[str] = None,
-    direction: str = "right",
+    label: Optional[str] = None,
     focus: bool = False,
     herdr_binary: str = "herdr",
     vibe_binary: str = "vibe",
     agents_dir: Optional[str] = None,
     prompts_dir: Optional[str] = None,
 ) -> dict:
-    """Create an interactive vibe agent pane and optionally hand it a ticket.
+    """Open an interactive vibe agent tab and optionally hand it a ticket.
 
-    Splits a herdr pane, registers the agent, launches `vibe --agent <role>`
+    Creates a herdr tab, registers the agent, launches `vibe --agent <role>`
     interactively, and sends an assign message. If `prompt` is given without
     `task_id`, a task is created from the prompt first — one call creates a
     dev and sends it the ticket. Roles: developer, reviewer, architect.
     """
     return _spawn_agent(
         _db_path(), agent_id, role, task_id=task_id, prompt=prompt,
-        direction=direction, focus=focus, herdr_binary=herdr_binary,
+        label=label, focus=focus, herdr_binary=herdr_binary,
         vibe_binary=vibe_binary,
         agents_dir=Path(agents_dir) if agents_dir else DEFAULT_AGENTS_DIR,
         prompts_dir=Path(prompts_dir) if prompts_dir else DEFAULT_PROMPTS_DIR,

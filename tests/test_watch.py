@@ -23,8 +23,8 @@ if args[:2] == ["workspace", "create"]:
         "tab": {"tab_id": "w1:t1"},
         "root_pane": {"pane_id": "w1:p1"},
     }}))
-elif args[:2] == ["pane", "split"]:
-    print(json.dumps({"result": {"pane": {"pane_id": "w1:p2"}}}))
+elif args[:2] == ["tab", "create"]:
+    print(json.dumps({"result": {"tab": {"tab_id": "w1:t2"}, "root_pane": {"pane_id": "w1:p2"}}}))
 elif args[:2] == ["pane", "get"]:
     dead = os.environ.get("FAKE_HERD_DEAD_PANES", "").split(",")
     if args[2] in dead:

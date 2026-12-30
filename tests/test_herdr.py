@@ -50,3 +50,16 @@ def test_workspace_create_parses_ids(tmp_path):
     client = HerdrClient(binary)
     ids = client.workspace_create("/tmp/project")
     assert ids == {"workspace_id": "wE", "tab_id": "wE:t1", "pane_id": "wE:p1"}
+
+
+def test_tab_create_parses_ids(tmp_path):
+    binary = write_exe(
+        tmp_path / "herdr",
+        "#!/usr/bin/env python3\n"
+        "import json\n"
+        "print(json.dumps({'result': {'tab': {'tab_id': 'wE:t2'},"
+        " 'root_pane': {'pane_id': 'wE:p2'}}}))\n",
+    )
+    client = HerdrClient(binary)
+    tab = client.tab_create("wE", cwd="/tmp/project", label="dev-1")
+    assert tab == {"tab_id": "wE:t2", "pane_id": "wE:p2"}

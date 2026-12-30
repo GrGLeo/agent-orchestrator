@@ -26,9 +26,9 @@ if args[:2] == ["workspace", "create"]:
         "tab": {"tab_id": "w1:t1"},
         "root_pane": {"pane_id": "w1:p1"},
     }}))
-elif args[:2] == ["pane", "split"]:
-    log_line("pane split " + " ".join(args[2:]))
-    print(json.dumps({"result": {"pane": {"pane_id": "w1:p2"}}}))
+elif args[:2] == ["tab", "create"]:
+    log_line("tab create " + " ".join(args[2:]))
+    print(json.dumps({"result": {"tab": {"tab_id": "w1:t2"}, "root_pane": {"pane_id": "w1:p2"}}}))
 elif args[:2] == ["pane", "run"]:
     log_line("pane run " + args[2] + " :: " + args[3])
     print(json.dumps({"result": {"pane_id": args[2]}}))
@@ -190,6 +190,7 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
     })
     assert not result.isError, payload
     assert payload["pane_id"] == "w1:p2"
+    assert payload["tab_id"] == "w1:t2"
     assert payload["task_id"] == 1  # task created from the prompt
 
     conn = connect(str(db))

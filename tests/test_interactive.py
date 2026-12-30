@@ -24,9 +24,9 @@ if args[:2] == ["workspace", "create"]:
         "tab": {"tab_id": "w1:t1"},
         "root_pane": {"pane_id": "w1:p1"},
     }}))
-elif args[:2] == ["pane", "split"]:
-    log_line("pane split " + " ".join(args[2:]))
-    print(json.dumps({"result": {"pane": {"pane_id": "w1:p2"}}}))
+elif args[:2] == ["tab", "create"]:
+    log_line("tab create " + " ".join(args[2:]))
+    print(json.dumps({"result": {"tab": {"tab_id": "w1:t2"}, "root_pane": {"pane_id": "w1:p2"}}}))
 elif args[:2] == ["pane", "run"]:
     log_line("pane run " + args[2] + " :: " + args[3])
     print(json.dumps({"result": {"pane_id": args[2]}}))
@@ -158,12 +158,13 @@ def test_spawn_creates_pane_and_assigns_task(db, fake_herdr, templates, tmp_path
     result = do_spawn(db, fake_herdr, templates,
                       "--agent", "dev-1", "--role", "developer", "--task", "1")
     assert result.exit_code == 0, output(result)
-    assert "started in pane w1:p2 with task 1" in output(result)
+    assert "started in tab w1:t2 (pane w1:p2) with task 1" in output(result)
 
     agent = fetch_one(db, "SELECT * FROM agents WHERE id = 'dev-1'")
     assert agent["role"] == "developer"
     ws = fetch_one(db, "SELECT * FROM workspaces WHERE agent_id = 'dev-1'")
     assert ws["pane_id"] == "w1:p2"
+    assert ws["tab_id"] == "w1:t2"
     assert ws["workspace_id"] == "w1"
 
     message = fetch_one(db, "SELECT * FROM messages WHERE to_agent = 'dev-1'")
@@ -173,7 +174,8 @@ def test_spawn_creates_pane_and_assigns_task(db, fake_herdr, templates, tmp_path
     assert message["from_agent"] == "orchestrator"
 
     log = fake_herdr["log"].read_text()
-    assert "pane split w1:p1" in log
+    assert "tab create" in log
+    assert "--workspace w1" in log
     launch = log.split("pane run w1:p2 :: ")[1]
     assert "--agent developer" in launch
     assert "dev-1" in launch

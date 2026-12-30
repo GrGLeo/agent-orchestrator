@@ -64,7 +64,7 @@ export ORCH_DB="$PWD/orchestrator.db"   # absolute path — panes have other cwd
 uv run orch up --cwd ~/code/my-project
 herdr  # attach to the workspace
 
-# Spawn role panes — each is an interactive vibe session with its role
+# Spawn role tabs — each is an interactive vibe session with its role
 # template. Run these yourself, or let the orchestrator agent run them.
 uv run orch task create --title "Implement login" --spec "Add OAuth2 login"
 uv run orch spawn --agent dev-1 --role developer --task 1
@@ -78,17 +78,17 @@ How it fits together:
   and launches `vibe --agent orchestrator` in the root pane. The pane shell
   exports `ORCH_DB` and puts the `orch` CLI on PATH, so the agent coordinates
   through SQLite from inside vibe.
-- **`orch spawn`** — splits a pane (`--direction right|down`, `--focus` to
-  steal focus), registers the agent, optionally sends it an `assign` message
-  (`--task N`), and launches `vibe --agent <role>` with your agent id in the
-  initial prompt.
+- **`orch spawn`** — opens a new **tab** in the workspace (`--label` to name
+  it, `--focus` to switch to it), registers the agent, optionally sends it an
+  `assign` message (`--task N` or `--prompt "ticket text"`), and launches
+  `vibe --agent <role>` with your agent id in the initial prompt.
 - **Role templates** — `orch/templates/agents/*.toml` +
   `orch/templates/prompts/*.md`, installed into `~/.vibe/agents` and
   `~/.vibe/prompts` by `orch agent install-templates`. They tell each role
   which `orch` commands to use (`message inbox`, `message send`,
   `task set-status`, …). Edit them and reinstall with `--force` to customize.
-- **You stay in the loop** — every pane is a real interactive vibe TUI; click
-  into any pane and talk to that agent directly.
+- **You stay in the loop** — every tab is a real interactive vibe TUI; click
+  into any tab and talk to that agent directly.
 
 ### MCP integration (orchestrator → agents)
 
@@ -109,7 +109,7 @@ spawn_agent(agent_id="dev-1", role="developer",
             prompt="Implement OAuth2 login with GitHub")
 ```
 
-This single call creates the task from the prompt, splits a herdr pane,
+This single call creates the task from the prompt, opens a herdr tab,
 launches the interactive developer vibe, and sends the assign message.
 List tools return wrapped objects (`{"tasks": [...]}`, `{"messages": [...]}`,
 `{"agents": [...]}`). The MCP SDK is pinned to `mcp>=1.2,<2` (v1 FastMCP API).

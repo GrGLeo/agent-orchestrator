@@ -614,29 +614,28 @@ def spawn(
     role: Role = typer.Option(..., "--role"),
     task: Optional[int] = typer.Option(None, "--task", help="Task to assign on spawn"),
     prompt: Optional[str] = typer.Option(None, "--prompt", help="Ticket text; creates a task if --task is omitted"),
-    target_pane: Optional[str] = typer.Option(None, "--target-pane", help="Pane to split (default: orchestrator pane)"),
-    direction: str = typer.Option("right", "--direction", help="right or down"),
-    cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new pane (default: orchestrator cwd)"),
-    focus: bool = typer.Option(False, "--focus", help="Focus the new pane"),
+    label: Optional[str] = typer.Option(None, "--label", help="Tab label (default: agent id)"),
+    cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new tab (default: orchestrator cwd)"),
+    focus: bool = typer.Option(False, "--focus", help="Focus the new tab"),
     herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
     vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
     bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
     agents_dir: Path = typer.Option(DEFAULT_AGENTS_DIR, "--agents-dir"),
     prompts_dir: Path = typer.Option(DEFAULT_PROMPTS_DIR, "--prompts-dir"),
 ):
-    """Split a pane and start an interactive vibe agent for a role."""
+    """Open a new tab and start an interactive vibe agent for a role."""
     try:
         result = spawn_agent(
             get_db(ctx), agent, role.value, task_id=task, prompt=prompt,
-            target_pane=target_pane, direction=direction, cwd=cwd, focus=focus,
+            cwd=cwd, focus=focus, label=label,
             herdr_binary=herdr_binary, vibe_binary=vibe_binary,
             bin_dir=bin_dir, agents_dir=agents_dir, prompts_dir=prompts_dir,
         )
     except (InteractiveError, HerdrError) as e:
         fail(str(e))
     typer.echo(
-        f"agent '{result['agent_id']}' ({result['role']}) started in pane"
-        f" {result['pane_id']}"
+        f"agent '{result['agent_id']}' ({result['role']}) started in tab"
+        f" {result['tab_id']} (pane {result['pane_id']})"
         + (f" with task {result['task_id']}" if result["task_id"] is not None else "")
     )
 

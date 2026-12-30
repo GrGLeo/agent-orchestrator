@@ -24,35 +24,36 @@ agent-to-agent RPC, full audit trail, restart-safe.
 
 ## M1 quickstart
 
-Requires Python 3.10+ (stdlib only, no dependencies).
+Requires Python 3.10+ and [uv](https://docs.astral.sh/uv/). The CLI is built
+with [Typer](https://typer.tiangolo.com/), tests run with
+[pytest](https://pytest.org/).
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -e .
+uv sync  # creates .venv, installs the project and dev dependencies
 
 export ORCH_DB=orchestrator.db
 
-orch init
-orch agent register --id orchestrator --role orchestrator
-orch agent register --id dev-1 --role developer
+uv run orch init
+uv run orch agent register --id orchestrator --role orchestrator
+uv run orch agent register --id dev-1 --role developer
 
 # Orchestrator creates work (manually in M1, from GitLab issues in M4)
-orch task create --title "Implement login" --spec "Add OAuth2 login"
+uv run orch task create --title "Implement login" --spec "Add OAuth2 login"
 
 # Developer claims the oldest open task; an 'assign' message lands in its inbox
-orch task claim --agent dev-1
-orch message inbox --agent dev-1
+uv run orch task claim --agent dev-1
+uv run orch message inbox --agent dev-1
 
 # Developer asks the orchestrator something (dev -> orchestrator)
-orch message send --from dev-1 --to orchestrator --type question \
+uv run orch message send --from dev-1 --to orchestrator --type question \
   --task 1 --body "Which OAuth2 provider?" --idempotency-key q1
 
 # Orchestrator reads and acknowledges
-orch message inbox --agent orchestrator
-orch message ack --id 2
+uv run orch message inbox --agent orchestrator
+uv run orch message ack --id 2
 
 # Audit trail
-orch event list --task 1
+uv run orch event list --task 1
 ```
 
 ## Design notes
@@ -68,5 +69,6 @@ orch event list --task 1
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests -v
+uv sync        # install project + dev dependencies
+uv run pytest  # run the test suite
 ```

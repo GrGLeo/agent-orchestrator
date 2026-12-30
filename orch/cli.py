@@ -1,35 +1,82 @@
-import argparse
 import json
-import os
 import sqlite3
-import sys
 import uuid
 from contextlib import closing
 from datetime import timedelta
+from enum import Enum
 from pathlib import Path
+from typing import Optional
+
+import typer
 
 from .db import DEFAULT_LEASE_SECONDS, connect, init_db, iso, utcnow
 
-ROLES = ("orchestrator", "developer", "reviewer", "architect")
-MESSAGE_TYPES = (
-    "assign",
-    "result",
-    "question",
-    "answer",
-    "review.request",
-    "review.verdict",
-    "escalate",
+
+class Role(str, Enum):
+    orchestrator = "orchestrator"
+    developer = "developer"
+    reviewer = "reviewer"
+    architect = "architect"
+
+
+class MessageType(str, Enum):
+    assign = "assign"
+    result = "result"
+    question = "question"
+    answer = "answer"
+    review_request = "review.request"
+    review_verdict = "review.verdict"
+    escalate = "escalate"
+
+
+class TaskStatus(str, Enum):
+    open = "open"
+    assigned = "assigned"
+    in_progress = "in_progress"
+    in_review = "in_review"
+    done = "done"
+    blocked = "blocked"
+
+
+app = typer.Typer(
+    help="SQLite-backed message-passing CLI for multi-agent orchestration.",
+    no_args_is_help=True,
 )
+agent_app = typer.Typer(help="Manage agents", no_args_is_help=True)
+task_app = typer.Typer(help="Manage tasks", no_args_is_help=True)
+message_app = typer.Typer(help="Send and receive messages", no_args_is_help=True)
+event_app = typer.Typer(help="Inspect the audit log", no_args_is_help=True)
+app.add_typer(agent_app, name="agent")
+app.add_typer(task_app, name="task")
+app.add_typer(message_app, name="message")
+app.add_typer(event_app, name="event")
 
 
 def fail(message):
-    print(f"error: {message}", file=sys.stderr)
-    raise SystemExit(1)
+    typer.echo(f"error: {message}", err=True)
+    raise typer.Exit(1)
 
 
-def read_text_arg(inline, file_path):
+def get_db(ctx: typer.Context) -> str:
+    return ctx.obj["db"]
+
+
+def get_conn(ctx: typer.Context) -> sqlite3.Connection:
+    db = get_db(ctx)
+    if not Path(db).exists():
+        fail(f"database '{db}' does not exist; run 'orch --db {db} init' first")
+    conn = connect(db)
+    try:
+        conn.execute("SELECT 1 FROM agents LIMIT 1").fetchone()
+    except sqlite3.OperationalError:
+        conn.close()
+        fail(f"database '{db}' is not initialized; run 'orch --db {db} init' first")
+    return conn
+
+
+def read_text_arg(inline: Optional[str], file_path: Optional[Path]) -> str:
     if file_path:
-        return Path(file_path).read_text()
+        return file_path.read_text()
     return inline or ""
 
 
@@ -47,73 +94,126 @@ def log_event(conn, actor, action, task_id=None, detail=""):
     )
 
 
-def cmd_init(args):
-    init_db(args.db)
-    print(f"initialized {args.db}")
+@app.callback()
+def main(
+    ctx: typer.Context,
+    db: str = typer.Option(
+        "orchestrator.db",
+        "--db",
+        envvar="ORCH_DB",
+        help="SQLite database path (default: $ORCH_DB or ./orchestrator.db)",
+    ),
+):
+    ctx.ensure_object(dict)
+    ctx.obj["db"] = db
 
 
-def cmd_agent_register(args):
-    with closing(connect(args.db)) as conn, conn:
+@app.command()
+def init(ctx: typer.Context):
+    """Initialize the database schema."""
+    init_db(get_db(ctx))
+    typer.echo(f"initialized {get_db(ctx)}")
+
+
+@agent_app.command()
+def register(
+    ctx: typer.Context,
+    id: str = typer.Option(..., "--id", help="Unique agent id"),
+    role: Role = typer.Option(..., "--role", help="Agent role"),
+    workspace: Optional[str] = typer.Option(None, "--workspace"),
+    pid: Optional[int] = typer.Option(None, "--pid"),
+):
+    """Register an agent."""
+    with closing(get_conn(ctx)) as conn, conn:
         try:
             conn.execute(
                 "INSERT INTO agents (id, role, workspace, pid, last_heartbeat)"
                 " VALUES (?, ?, ?, ?, ?)",
-                (args.id, args.role, args.workspace, args.pid, iso(utcnow())),
+                (id, role.value, workspace, pid, iso(utcnow())),
             )
         except sqlite3.IntegrityError:
-            fail(f"agent '{args.id}' is already registered")
-        log_event(conn, args.id, "agent.registered", detail=args.role)
-    print(f"registered {args.role} '{args.id}'")
+            fail(f"agent '{id}' is already registered")
+        log_event(conn, id, "agent.registered", detail=role.value)
+    typer.echo(f"registered {role.value} '{id}'")
 
 
-def cmd_agent_heartbeat(args):
-    with closing(connect(args.db)) as conn, conn:
-        require_agent(conn, args.id)
+@agent_app.command()
+def heartbeat(ctx: typer.Context, id: str = typer.Option(..., "--id")):
+    """Record an agent heartbeat."""
+    with closing(get_conn(ctx)) as conn, conn:
+        require_agent(conn, id)
         conn.execute(
             "UPDATE agents SET last_heartbeat = ? WHERE id = ?",
-            (iso(utcnow()), args.id),
+            (iso(utcnow()), id),
         )
-        log_event(conn, args.id, "agent.heartbeat")
-    print(f"heartbeat recorded for '{args.id}'")
+        log_event(conn, id, "agent.heartbeat")
+    typer.echo(f"heartbeat recorded for '{id}'")
 
 
-def cmd_task_create(args):
-    spec = read_text_arg(args.spec, args.spec_file)
-    with closing(connect(args.db)) as conn, conn:
+@task_app.command()
+def create(
+    ctx: typer.Context,
+    title: str = typer.Option(..., "--title"),
+    spec: Optional[str] = typer.Option(None, "--spec", help="Task specification (inline text)"),
+    spec_file: Optional[Path] = typer.Option(None, "--spec-file", help="Read the specification from a file"),
+    gitlab_issue: Optional[str] = typer.Option(None, "--gitlab-issue", help="GitLab issue URL this task comes from"),
+    actor: str = typer.Option("orchestrator", "--actor", help="Agent creating the task"),
+):
+    """Create a task."""
+    spec_text = read_text_arg(spec, spec_file)
+    with closing(get_conn(ctx)) as conn, conn:
         cur = conn.execute(
             "INSERT INTO tasks (gitlab_issue, title, spec) VALUES (?, ?, ?)",
-            (args.gitlab_issue, args.title, spec),
+            (gitlab_issue, title, spec_text),
         )
         task_id = cur.lastrowid
-        log_event(conn, args.actor, "task.created", task_id, args.title)
-    print(f"created task {task_id}: {args.title}")
+        log_event(conn, actor, "task.created", task_id, title)
+    typer.echo(f"created task {task_id}: {title}")
 
 
-def cmd_task_list(args):
+@task_app.command("list")
+def list_tasks(
+    ctx: typer.Context,
+    status: Optional[TaskStatus] = typer.Option(None, "--status"),
+):
+    """List tasks."""
     query = "SELECT * FROM tasks"
     params = ()
-    if args.status:
+    if status:
         query += " WHERE status = ?"
-        params = (args.status,)
+        params = (status.value,)
     query += " ORDER BY id"
-    with closing(connect(args.db)) as conn:
+    with closing(get_conn(ctx)) as conn:
         rows = conn.execute(query, params).fetchall()
     if not rows:
-        print("no tasks")
+        typer.echo("no tasks")
         return
     for r in rows:
-        print(
+        typer.echo(
             f"[{r['id']}] {r['status']:<12} {r['title']}"
             f" (assignee: {r['assignee'] or '-'}, lease: {r['lease_expires'] or '-'})"
         )
 
 
-def cmd_task_claim(args):
-    conn = connect(args.db)
+@task_app.command()
+def claim(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent", help="Agent claiming the task"),
+    orchestrator: str = typer.Option(
+        "orchestrator", "--orchestrator",
+        help="Agent id that sends the assign message",
+    ),
+    lease: int = typer.Option(
+        DEFAULT_LEASE_SECONDS, "--lease",
+        help="Lease duration in seconds before the task is requeued",
+    ),
+):
+    """Atomically claim the oldest open task."""
+    conn = get_conn(ctx)
     try:
         conn.execute("BEGIN IMMEDIATE")
-        require_agent(conn, args.agent)
-        require_agent(conn, args.orchestrator)
+        require_agent(conn, agent)
+        require_agent(conn, orchestrator)
         now = iso(utcnow())
         conn.execute(
             "UPDATE tasks SET status = 'open', assignee = NULL, lease_expires = NULL"
@@ -125,13 +225,13 @@ def cmd_task_claim(args):
         ).fetchone()
         if row is None:
             conn.rollback()
-            print("no open tasks")
+            typer.echo("no open tasks")
             return
-        lease = iso(utcnow() + timedelta(seconds=args.lease))
+        lease_expires = iso(utcnow() + timedelta(seconds=lease))
         task = conn.execute(
             "UPDATE tasks SET status = 'assigned', assignee = ?, lease_expires = ?"
             " WHERE id = ? AND status = 'open' RETURNING *",
-            (args.agent, lease, row["id"]),
+            (agent, lease_expires, row["id"]),
         ).fetchone()
         if task is None:
             conn.rollback()
@@ -142,40 +242,51 @@ def cmd_task_claim(args):
             (
                 f"task-{task['id']}",
                 task["id"],
-                args.orchestrator,
-                args.agent,
+                orchestrator,
+                agent,
                 task["spec"] or task["title"],
             ),
         )
-        log_event(conn, args.agent, "task.claimed", task["id"], task["title"])
+        log_event(conn, agent, "task.claimed", task["id"], task["title"])
         conn.commit()
     finally:
         conn.close()
-    print(f"claimed task {task['id']}: {task['title']} (lease {args.lease}s)")
+    typer.echo(f"claimed task {task['id']}: {task['title']} (lease {lease}s)")
 
 
-def cmd_message_send(args):
-    body = read_text_arg(args.body, args.body_file)
-    payload = args.payload or "{}"
+@message_app.command()
+def send(
+    ctx: typer.Context,
+    from_agent: str = typer.Option(..., "--from"),
+    to: str = typer.Option(..., "--to"),
+    type: MessageType = typer.Option(..., "--type"),
+    task: Optional[int] = typer.Option(None, "--task", help="Related task id"),
+    thread: Optional[str] = typer.Option(None, "--thread", help="Thread id (default: task-<id> or a random id)"),
+    body: Optional[str] = typer.Option(None, "--body", help="Message body (inline text)"),
+    body_file: Optional[Path] = typer.Option(None, "--body-file", help="Read the message body from a file"),
+    payload: Optional[str] = typer.Option(None, "--payload", help="JSON payload string"),
+    idempotency_key: Optional[str] = typer.Option(None, "--idempotency-key", help="Deduplicate retries with this key"),
+):
+    """Send a message to an agent."""
+    body_text = read_text_arg(body, body_file)
+    payload_text = payload or "{}"
     try:
-        json.loads(payload)
+        json.loads(payload_text)
     except json.JSONDecodeError as e:
         fail(f"invalid --payload JSON: {e}")
-    thread = args.thread or (
-        f"task-{args.task}" if args.task else uuid.uuid4().hex
-    )
-    with closing(connect(args.db)) as conn, conn:
-        require_agent(conn, args.from_agent)
-        require_agent(conn, args.to)
-        if args.idempotency_key:
+    thread_id = thread or (f"task-{task}" if task else uuid.uuid4().hex)
+    with closing(get_conn(ctx)) as conn, conn:
+        require_agent(conn, from_agent)
+        require_agent(conn, to)
+        if idempotency_key:
             existing = conn.execute(
                 "SELECT id FROM messages WHERE idempotency_key = ?",
-                (args.idempotency_key,),
+                (idempotency_key,),
             ).fetchone()
             if existing:
-                print(
+                typer.echo(
                     f"duplicate suppressed: message {existing['id']}"
-                    f" already exists for key '{args.idempotency_key}'"
+                    f" already exists for key '{idempotency_key}'"
                 )
                 return
         try:
@@ -184,174 +295,92 @@ def cmd_message_send(args):
                 " type, body, payload_json, idempotency_key)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (
-                    thread,
-                    args.task,
-                    args.from_agent,
-                    args.to,
-                    args.type,
-                    body,
-                    payload,
-                    args.idempotency_key,
+                    thread_id,
+                    task,
+                    from_agent,
+                    to,
+                    type.value,
+                    body_text,
+                    payload_text,
+                    idempotency_key,
                 ),
             )
         except sqlite3.IntegrityError as e:
             fail(f"could not send message: {e}")
         log_event(
-            conn, args.from_agent, "message.sent", args.task,
-            f"{args.type} -> {args.to} (message {cur.lastrowid})",
+            conn, from_agent, "message.sent", task,
+            f"{type.value} -> {to} (message {cur.lastrowid})",
         )
-    print(f"sent message {cur.lastrowid} ({args.type}) to '{args.to}' on thread {thread}")
+    typer.echo(f"sent message {cur.lastrowid} ({type.value}) to '{to}' on thread {thread_id}")
 
 
-def cmd_message_inbox(args):
+@message_app.command()
+def inbox(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    show_all: bool = typer.Option(False, "--all", help="Include acked/done messages"),
+):
+    """List messages sent to an agent."""
     query = "SELECT * FROM messages WHERE to_agent = ?"
-    if not args.all:
+    if not show_all:
         query += " AND status = 'pending'"
     query += " ORDER BY id"
-    with closing(connect(args.db)) as conn:
-        rows = conn.execute(query, (args.agent,)).fetchall()
+    with closing(get_conn(ctx)) as conn:
+        rows = conn.execute(query, (agent,)).fetchall()
     if not rows:
-        print("inbox empty")
+        typer.echo("inbox empty")
         return
     for r in rows:
-        print(
+        typer.echo(
             f"[{r['id']}] {r['status']} {r['type']}"
             f" {r['from_agent']} -> {r['to_agent']}"
             f" (task {r['task_id'] or '-'}, thread {r['thread_id']})"
         )
         if r["body"]:
-            print(f"    {r['body']}")
+            typer.echo(f"    {r['body']}")
 
 
-def cmd_message_ack(args):
-    status = "done" if args.done else "ack"
-    with closing(connect(args.db)) as conn, conn:
+@message_app.command()
+def ack(
+    ctx: typer.Context,
+    id: int = typer.Option(..., "--id"),
+    done: bool = typer.Option(False, "--done", help="Mark as done instead of just acknowledged"),
+):
+    """Acknowledge a message."""
+    status = "done" if done else "ack"
+    with closing(get_conn(ctx)) as conn, conn:
         row = conn.execute(
             "UPDATE messages SET status = ? WHERE id = ? RETURNING *",
-            (status, args.id),
+            (status, id),
         ).fetchone()
         if row is None:
-            fail(f"message {args.id} not found")
+            fail(f"message {id} not found")
         log_event(
             conn, row["to_agent"], f"message.{status}", row["task_id"],
-            f"message {args.id} ({row['type']})",
+            f"message {id} ({row['type']})",
         )
-    print(f"message {args.id} marked {status}")
+    typer.echo(f"message {id} marked {status}")
 
 
-def cmd_event_list(args):
+@event_app.command("list")
+def list_events(
+    ctx: typer.Context,
+    task: Optional[int] = typer.Option(None, "--task", help="Filter by task id"),
+):
+    """List events."""
     query = "SELECT * FROM events"
     params = ()
-    if args.task:
+    if task:
         query += " WHERE task_id = ?"
-        params = (args.task,)
+        params = (task,)
     query += " ORDER BY id"
-    with closing(connect(args.db)) as conn:
+    with closing(get_conn(ctx)) as conn:
         rows = conn.execute(query, params).fetchall()
     if not rows:
-        print("no events")
+        typer.echo("no events")
         return
     for r in rows:
-        print(
+        typer.echo(
             f"[{r['id']}] {r['created_at']} {r['actor']} {r['action']}"
             f" (task {r['task_id'] or '-'}) {r['detail']}"
         )
-
-
-def build_parser():
-    parser = argparse.ArgumentParser(
-        prog="orch",
-        description="SQLite-backed message-passing CLI for multi-agent orchestration.",
-    )
-    parser.add_argument(
-        "--db",
-        default=os.environ.get("ORCH_DB", "orchestrator.db"),
-        help="SQLite database path (default: $ORCH_DB or ./orchestrator.db)",
-    )
-    sub = parser.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser("init", help="Initialize the database schema")
-    p.set_defaults(func=cmd_init)
-
-    agent = sub.add_parser("agent", help="Manage agents")
-    agent_sub = agent.add_subparsers(dest="agent_command", required=True)
-    p = agent_sub.add_parser("register", help="Register an agent")
-    p.add_argument("--id", required=True)
-    p.add_argument("--role", required=True, choices=ROLES)
-    p.add_argument("--workspace")
-    p.add_argument("--pid", type=int)
-    p.set_defaults(func=cmd_agent_register)
-    p = agent_sub.add_parser("heartbeat", help="Record an agent heartbeat")
-    p.add_argument("--id", required=True)
-    p.set_defaults(func=cmd_agent_heartbeat)
-
-    task = sub.add_parser("task", help="Manage tasks")
-    task_sub = task.add_subparsers(dest="task_command", required=True)
-    p = task_sub.add_parser("create", help="Create a task")
-    p.add_argument("--title", required=True)
-    p.add_argument("--spec", help="Task specification (inline text)")
-    p.add_argument("--spec-file", help="Read the specification from a file")
-    p.add_argument("--gitlab-issue", help="GitLab issue URL this task comes from")
-    p.add_argument("--actor", default="orchestrator", help="Agent creating the task")
-    p.set_defaults(func=cmd_task_create)
-    p = task_sub.add_parser("list", help="List tasks")
-    p.add_argument(
-        "--status",
-        choices=("open", "assigned", "in_progress", "in_review", "done", "blocked"),
-    )
-    p.set_defaults(func=cmd_task_list)
-    p = task_sub.add_parser("claim", help="Atomically claim the oldest open task")
-    p.add_argument("--agent", required=True, help="Agent claiming the task")
-    p.add_argument(
-        "--orchestrator",
-        default="orchestrator",
-        help="Agent id that sends the assign message (default: orchestrator)",
-    )
-    p.add_argument("--lease", type=int, default=DEFAULT_LEASE_SECONDS,
-                   help="Lease duration in seconds before the task is requeued")
-    p.set_defaults(func=cmd_task_claim)
-
-    message = sub.add_parser("message", help="Send and receive messages")
-    message_sub = message.add_subparsers(dest="message_command", required=True)
-    p = message_sub.add_parser("send", help="Send a message to an agent")
-    p.add_argument("--from", dest="from_agent", required=True)
-    p.add_argument("--to", required=True)
-    p.add_argument("--type", required=True, choices=MESSAGE_TYPES)
-    p.add_argument("--task", type=int, help="Related task id")
-    p.add_argument("--thread", help="Thread id (default: task-<id> or a random id)")
-    p.add_argument("--body", help="Message body (inline text)")
-    p.add_argument("--body-file", help="Read the message body from a file")
-    p.add_argument("--payload", help="JSON payload string")
-    p.add_argument("--idempotency-key", help="Deduplicate retries with this key")
-    p.set_defaults(func=cmd_message_send)
-    p = message_sub.add_parser("inbox", help="List messages sent to an agent")
-    p.add_argument("--agent", required=True)
-    p.add_argument("--all", action="store_true", help="Include acked/done messages")
-    p.set_defaults(func=cmd_message_inbox)
-    p = message_sub.add_parser("ack", help="Acknowledge a message")
-    p.add_argument("--id", type=int, required=True)
-    p.add_argument("--done", action="store_true",
-                   help="Mark as done instead of just acknowledged")
-    p.set_defaults(func=cmd_message_ack)
-
-    event = sub.add_parser("event", help="Inspect the audit log")
-    event_sub = event.add_subparsers(dest="event_command", required=True)
-    p = event_sub.add_parser("list", help="List events")
-    p.add_argument("--task", type=int, help="Filter by task id")
-    p.set_defaults(func=cmd_event_list)
-
-    return parser
-
-
-def main(argv=None):
-    args = build_parser().parse_args(argv)
-    if args.command != "init" and not Path(args.db).exists():
-        fail(f"database '{args.db}' does not exist; run 'orch --db {args.db} init' first")
-    try:
-        args.func(args)
-    except sqlite3.OperationalError as e:
-        fail(str(e))
-
-
-if __name__ == "__main__":
-    main()

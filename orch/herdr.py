@@ -12,7 +12,7 @@ class HerdrClient:
     def __init__(self, binary: str = "herdr"):
         self.binary = binary
 
-    def _call(self, *args: str):
+    def _call(self, *args: str, allow_empty: bool = False):
         try:
             proc = subprocess.run(
                 [self.binary, *args],
@@ -27,6 +27,10 @@ class HerdrClient:
                 f"herdr {' '.join(args)} failed ({proc.returncode}):"
                 f" {proc.stderr.strip()}"
             )
+        if not proc.stdout.strip():
+            if allow_empty:
+                return {}
+            raise HerdrError(f"herdr {' '.join(args)} returned empty output")
         try:
             return json.loads(proc.stdout)
         except json.JSONDecodeError:
@@ -54,7 +58,8 @@ class HerdrClient:
             raise HerdrError(f"unexpected workspace create response: {data!r}")
 
     def pane_run(self, pane_id: str, command: str):
-        return self._call("pane", "run", pane_id, command)
+        # herdr acknowledges pane run with empty stdout on success.
+        return self._call("pane", "run", pane_id, command, allow_empty=True)
 
     def pane_split(self, target_pane: str, direction: str = "right",
                    cwd: str | None = None, focus: bool = False) -> dict:

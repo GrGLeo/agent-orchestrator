@@ -20,15 +20,19 @@ from .db import connect, init_db, iso, utcnow
 from .interactive import (
     DEFAULT_AGENTS_DIR,
     DEFAULT_PROMPTS_DIR,
+    InteractiveError,
     default_bin_dir,
     spawn_agent as _spawn_agent,
+    stop_agent as _stop_agent,
 )
+from .review import ReviewError, request_review as _request_review
 
 MESSAGE_TYPES = (
     "assign", "result", "question", "answer",
     "review.request", "review.verdict", "escalate",
 )
-TASK_STATUSES = ("open", "assigned", "in_progress", "in_review", "done", "blocked")
+TASK_STATUSES = ("open", "assigned", "in_progress", "implemented",
+                 "in_review", "done", "blocked")
 
 mcp = FastMCP("agent-orchestrator")
 
@@ -54,6 +58,7 @@ def spawn_agent(
     prompt: Optional[str] = None,
     label: Optional[str] = None,
     focus: bool = False,
+    auto_approve: bool = False,
     herdr_binary: str = "herdr",
     vibe_binary: str = "vibe",
     agents_dir: Optional[str] = None,
@@ -68,11 +73,26 @@ def spawn_agent(
     """
     return _spawn_agent(
         _db_path(), agent_id, role, task_id=task_id, prompt=prompt,
-        label=label, focus=focus, herdr_binary=herdr_binary,
+        label=label, focus=focus, auto_approve=auto_approve,
+        herdr_binary=herdr_binary,
         vibe_binary=vibe_binary,
         agents_dir=Path(agents_dir) if agents_dir else DEFAULT_AGENTS_DIR,
         prompts_dir=Path(prompts_dir) if prompts_dir else DEFAULT_PROMPTS_DIR,
     )
+
+
+@mcp.tool()
+def stop_agent(agent_id: str, force: bool = False,
+               herdr_binary: str = "herdr") -> dict:
+    """Close an agent's herdr tab and mark it stopped to free resources.
+
+    The same agent id can be spawned again later. Agents with active tasks
+    refuse to stop unless force=true, which requeues those tasks.
+    """
+    try:
+        return _stop_agent(_db_path(), agent_id, herdr_binary, force)
+    except InteractiveError as e:
+        raise ValueError(str(e))
 
 
 @mcp.tool()
@@ -206,6 +226,22 @@ def set_task_status(task_id: int, status: str,
                 (task_id, actor, status),
             )
         return f"task {task_id} -> {status}"
+    finally:
+        conn.close()
+
+
+@mcp.tool()
+def request_review(task_id: int, reviewer_id: Optional[str] = None,
+                   body: Optional[str] = None) -> dict:
+    """Send an implemented task to review: marks it in_review and sends a
+    review.request message to a reviewer (auto-selected if omitted)."""
+    conn = _connect()
+    try:
+        with conn:
+            return _request_review(conn, task_id, reviewer_id=reviewer_id,
+                                   body=body)
+    except ReviewError as e:
+        raise ValueError(str(e))
     finally:
         conn.close()
 

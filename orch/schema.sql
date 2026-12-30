@@ -13,7 +13,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     title         TEXT NOT NULL,
     spec          TEXT NOT NULL DEFAULT '',
     status        TEXT NOT NULL DEFAULT 'open'
-                  CHECK (status IN ('open', 'assigned', 'in_progress', 'in_review', 'done', 'blocked')),
+                  CHECK (status IN ('open', 'assigned', 'in_progress', 'implemented', 'in_review', 'done', 'blocked')),
     assignee      TEXT REFERENCES agents(id),
     lease_expires TEXT,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -67,6 +67,13 @@ CREATE TABLE IF NOT EXISTS watch_state (
     agent_id               TEXT PRIMARY KEY REFERENCES agents(id),
     last_nudged_message_id INTEGER NOT NULL DEFAULT 0,
     last_nudge_at          TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_watch_state (
+    task_id       INTEGER PRIMARY KEY REFERENCES tasks(id),
+    last_status   TEXT NOT NULL,
+    last_assignee TEXT,
+    updated_at    TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (to_agent, status);

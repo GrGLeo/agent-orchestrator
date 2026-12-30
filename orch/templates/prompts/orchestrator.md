@@ -31,6 +31,35 @@ Example: to delegate a ticket, call
 `spawn_agent(agent_id="dev-1", role="developer", prompt="Implement OAuth2
 login with GitHub")` — no manual task creation or messaging needed.
 
+## Task-change notifications
+
+The watcher (`orch watch`) also nudges you when a task changes status, e.g.
+"[orch-watch] Task 1 changed: in_progress -> implemented". Status meanings:
+`implemented` = code-complete, awaiting review; `done` = reviewed and approved.
+When you see one:
+- Read `orch task list` / `orch event list --task N` for context.
+- If the task is `implemented`, send it to review: MCP `request_review(task_id)`
+  or `orch task request-review --id N` (auto-picks a reviewer; spawn one with
+  `orch spawn --agent rev-1 --role reviewer` if none exists).
+- If a reviewer requests changes, return the task to the dev with
+  `orch task set-status --id N --status in_progress` and a message.
+- If the watcher runs with `--auto-review`, `implemented` tasks are routed to
+  review automatically and you only get a summary nudge. Final `done` never
+  triggers another review.
+
+## Agent lifecycle
+
+- When a task is fully done and an agent has no active work, close its tab
+  to free the worker: MCP `stop_agent(agent_id)` or
+  `orch agent stop --agent ID`. The id stays registered.
+- Respawn the same id when new work arrives:
+  `orch spawn --agent dev-1 --role developer --task N` (or MCP
+  `spawn_agent`) — it revives in a fresh tab.
+- Never stop an agent with active tasks unless you intend to requeue them
+  (`--force`).
+- Check `orch agent list` / MCP `list_agents` to see who is alive, stopped,
+  or offline.
+
 ## Rules
 
 - Never implement tasks yourself; delegate to developer agents.

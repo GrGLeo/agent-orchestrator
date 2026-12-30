@@ -29,6 +29,9 @@ if args[:2] == ["workspace", "create"]:
 elif args[:2] == ["tab", "create"]:
     log_line("tab create " + " ".join(args[2:]))
     print(json.dumps({"result": {"tab": {"tab_id": "w1:t2"}, "root_pane": {"pane_id": "w1:p2"}}}))
+elif args[:2] == ["tab", "close"]:
+    log_line("tab close " + args[2])
+    print(json.dumps({"result": {}}))
 elif args[:2] == ["pane", "run"]:
     log_line("pane run " + args[2] + " :: " + args[3])
     print(json.dumps({"result": {"pane_id": args[2]}}))
@@ -114,6 +117,7 @@ def test_mcp_lists_tools(db):
     assert {
         "spawn_agent", "create_task", "send_message", "read_inbox",
         "ack_message", "list_tasks", "set_task_status", "list_agents",
+        "request_review", "stop_agent",
     } <= names
 
 
@@ -184,6 +188,7 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
         "agent_id": "dev-1",
         "role": "developer",
         "prompt": "Implement OAuth2 login with GitHub",
+        "auto_approve": True,
         "herdr_binary": fake_herdr["binary"],
         "agents_dir": str(templates["agents"]),
         "prompts_dir": str(templates["prompts"]),
@@ -201,9 +206,53 @@ def test_mcp_spawn_agent_with_ticket(db, fake_herdr, templates, tmp_path):
     conn.close()
     assert "Implement OAuth2 login with GitHub" in task["spec"]
     assert message["type"] == "assign"
+    assert message["status"] == "ack"  # delivered once, in the launch prompt
     assert "Implement OAuth2 login with GitHub" in message["body"]
     assert agent["role"] == "developer"
-    assert "pane run w1:p2" in fake_herdr["log"].read_text()
+    log = fake_herdr["log"].read_text()
+    assert "pane run w1:p2" in log
+    assert "--auto-approve" in log
+    assert "Implement OAuth2 login with GitHub" in log  # ticket in prompt
+
+
+def test_mcp_request_review(db):
+    register(db, "orchestrator", "orchestrator")
+    register(db, "rev-1", "reviewer")
+    call_tool("create_task", {"title": "Implement login"})
+
+    result, payload = call_tool("request_review", {"task_id": 1})
+    assert not result.isError, payload
+    assert payload["reviewer_id"] == "rev-1"
+    assert payload["status"] == "in_review"
+
+    result, payload = call_tool("read_inbox", {"agent_id": "rev-1"})
+    assert payload["messages"][0]["type"] == "review.request"
+    result, payload = call_tool("list_tasks", {})
+    assert payload["tasks"][0]["status"] == "in_review"
+
+    result, _ = call_tool("request_review", {"task_id": 99})
+    assert result.isError
+
+
+def test_mcp_stop_agent(db, fake_herdr, templates, tmp_path):
+    register(db, "orchestrator", "orchestrator")
+    result = run_cli(db, "up", "--cwd", str(tmp_path),
+                     "--herdr-binary", fake_herdr["binary"],
+                     "--agents-dir", str(templates["agents"]),
+                     "--prompts-dir", str(templates["prompts"]))
+    assert result.exit_code == 0, output(result)
+    result = run_cli(db, "spawn", "--agent", "dev-1", "--role", "developer",
+                     "--herdr-binary", fake_herdr["binary"],
+                     "--agents-dir", str(templates["agents"]),
+                     "--prompts-dir", str(templates["prompts"]))
+    assert result.exit_code == 0, output(result)
+
+    result, payload = call_tool("stop_agent", {
+        "agent_id": "dev-1", "herdr_binary": fake_herdr["binary"],
+    })
+    assert not result.isError, payload
+    assert payload["status"] == "stopped"
+    assert "tab close w1:t2" in fake_herdr["log"].read_text()
 
 
 def test_mcp_install_config(db, tmp_path):

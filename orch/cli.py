@@ -20,6 +20,7 @@ from .interactive import (
     check_templates,
     install_templates,
     spawn_agent,
+    stop_agent,
 )
 from .recovery import requeue_expired
 from .supervisor import (
@@ -51,6 +52,7 @@ class TaskStatus(str, Enum):
     open = "open"
     assigned = "assigned"
     in_progress = "in_progress"
+    implemented = "implemented"
     in_review = "in_review"
     done = "done"
     blocked = "blocked"
@@ -501,6 +503,10 @@ def worker_run(
     lease: int = typer.Option(DEFAULT_LEASE_SECONDS, "--lease"),
     heartbeat_interval: float = typer.Option(10.0, "--heartbeat-interval"),
     max_turns: Optional[int] = typer.Option(None, "--max-turns"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Run vibe with --auto-approve (no tool approval prompts)",
+    ),
 ):
     """Execute an assign message with vibe (runs inside the workspace pane)."""
     try:
@@ -510,6 +516,7 @@ def worker_run(
             lease_seconds=lease,
             heartbeat_interval=heartbeat_interval,
             max_turns=max_turns,
+            auto_approve=auto_approve,
         )
     except WorkerError as e:
         fail(str(e))
@@ -532,6 +539,46 @@ def agent_install_templates(
     """Install vibe role templates into ~/.vibe/agents and ~/.vibe/prompts."""
     for line in install_templates(agents_dir, prompts_dir, force, auto_approve):
         typer.echo(line)
+
+
+@agent_app.command("stop")
+def agent_stop(
+    ctx: typer.Context,
+    agent: str = typer.Option(..., "--agent"),
+    force: bool = typer.Option(
+        False, "--force", help="Stop despite active tasks and requeue them",
+    ),
+    herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
+):
+    """Close an agent's tab and mark it stopped (respawnable later)."""
+    try:
+        result = stop_agent(get_db(ctx), agent, herdr_binary, force)
+    except (InteractiveError, HerdrError) as e:
+        fail(str(e))
+    typer.echo(
+        f"agent '{agent}' stopped (tab {result['tab_id']} closed)"
+        + (f"; requeued tasks {result['requeued_tasks']}"
+           if result["requeued_tasks"] else "")
+    )
+
+
+@agent_app.command("list")
+def agent_list(ctx: typer.Context):
+    """List registered agents and their tabs."""
+    with closing(get_conn(ctx)) as conn:
+        rows = conn.execute(
+            "SELECT a.id, a.role, a.status, w.tab_id, w.pane_id"
+            " FROM agents a LEFT JOIN workspaces w ON w.agent_id = a.id"
+            " ORDER BY a.id"
+        ).fetchall()
+    if not rows:
+        typer.echo("no agents")
+        return
+    for r in rows:
+        typer.echo(
+            f"{r['id']:<20} {r['role']:<12} {r['status']:<10}"
+            f" tab={r['tab_id'] or '-'} pane={r['pane_id'] or '-'}"
+        )
 
 
 @task_app.command("set-status")
@@ -559,6 +606,10 @@ def up(
     cwd: Path = typer.Option(Path.cwd(), "--cwd", help="Project directory for the workspace"),
     label: str = typer.Option("orchestrator", "--label"),
     focus: bool = typer.Option(False, "--focus", help="Focus the new workspace"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Launch vibe with --auto-approve (no tool approval prompts)",
+    ),
     herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
     vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
     bin_dir: Optional[Path] = typer.Option(None, "--bin-dir", help="Directory containing the orch CLI"),
@@ -593,6 +644,7 @@ def up(
             get_db(ctx), "orchestrator", "orchestrator", cwd,
             build_initial_prompt("orchestrator", "orchestrator"),
             vibe_binary=vibe_binary, bin_dir=bin_dir,
+            auto_approve=auto_approve,
         )
         try:
             client.pane_run(ids["pane_id"], command)
@@ -617,6 +669,10 @@ def spawn(
     label: Optional[str] = typer.Option(None, "--label", help="Tab label (default: agent id)"),
     cwd: Optional[Path] = typer.Option(None, "--cwd", help="cwd for the new tab (default: orchestrator cwd)"),
     focus: bool = typer.Option(False, "--focus", help="Focus the new tab"),
+    auto_approve: bool = typer.Option(
+        False, "--auto-approve",
+        help="Launch vibe with --auto-approve (no tool approval prompts)",
+    ),
     herdr_binary: str = typer.Option("herdr", "--herdr-binary"),
     vibe_binary: str = typer.Option("vibe", "--vibe-binary"),
     bin_dir: Optional[Path] = typer.Option(None, "--bin-dir"),
@@ -627,7 +683,7 @@ def spawn(
     try:
         result = spawn_agent(
             get_db(ctx), agent, role.value, task_id=task, prompt=prompt,
-            cwd=cwd, focus=focus, label=label,
+            cwd=cwd, focus=focus, label=label, auto_approve=auto_approve,
             herdr_binary=herdr_binary, vibe_binary=vibe_binary,
             bin_dir=bin_dir, agents_dir=agents_dir, prompts_dir=prompts_dir,
         )
@@ -637,6 +693,30 @@ def spawn(
         f"agent '{result['agent_id']}' ({result['role']}) started in tab"
         f" {result['tab_id']} (pane {result['pane_id']})"
         + (f" with task {result['task_id']}" if result["task_id"] is not None else "")
+    )
+
+
+@task_app.command("request-review")
+def task_request_review(
+    ctx: typer.Context,
+    id: int = typer.Option(..., "--id"),
+    reviewer: Optional[str] = typer.Option(None, "--reviewer"),
+    body: Optional[str] = typer.Option(None, "--body"),
+):
+    """Mark a task in_review and send a review.request to a reviewer."""
+    from .review import ReviewError, request_review
+
+    conn = get_conn(ctx)
+    try:
+        with conn:
+            result = request_review(conn, id, reviewer_id=reviewer, body=body)
+    except ReviewError as e:
+        fail(str(e))
+    finally:
+        conn.close()
+    typer.echo(
+        f"task {id} -> in_review; review requested from"
+        f" {result['reviewer_id']} (message {result['message_id']})"
     )
 
 
@@ -683,8 +763,12 @@ def watch(
         False, "--no-nudge-orchestrator",
         help="Heartbeat the orchestrator pane but don't nudge it",
     ),
+    auto_review: bool = typer.Option(
+        False, "--auto-review",
+        help="Automatically send implemented tasks to a reviewer (in_review + review.request)",
+    ),
 ):
-    """Autopilot: heartbeat interactive panes and nudge them on new mail."""
+    """Autopilot: heartbeat panes, nudge on new mail and task changes."""
     import json as jsonlib
 
     from .watch import WatchError, run_watch
@@ -695,6 +779,7 @@ def watch(
             get_db(ctx), interval=interval, once=once,
             herdr_binary=herdr_binary, only_agent_ids=agent_ids,
             nudge_orchestrator=not no_nudge_orchestrator,
+            auto_review=auto_review,
         )
     except WatchError as e:
         fail(str(e))

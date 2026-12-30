@@ -141,6 +141,17 @@ def test_up_launches_interactive_orchestrator(db, fake_herdr, templates, tmp_pat
     assert "--trust" in launch
 
 
+def test_up_with_auto_approve(db, fake_herdr, templates, tmp_path):
+    result = run_cli(db, "up", "--cwd", str(tmp_path),
+                     "--herdr-binary", fake_herdr["binary"],
+                     "--agents-dir", str(templates["agents"]),
+                     "--prompts-dir", str(templates["prompts"]),
+                     "--auto-approve")
+    assert result.exit_code == 0, output(result)
+    launch = fake_herdr["log"].read_text().split("pane run w1:p1 :: ")[1]
+    assert "--auto-approve" in launch
+
+
 def test_up_without_templates_fails(db, fake_herdr, tmp_path):
     result = run_cli(db, "up", "--cwd", str(tmp_path),
                      "--herdr-binary", fake_herdr["binary"],
@@ -169,7 +180,7 @@ def test_spawn_creates_pane_and_assigns_task(db, fake_herdr, templates, tmp_path
 
     message = fetch_one(db, "SELECT * FROM messages WHERE to_agent = 'dev-1'")
     assert message["type"] == "assign"
-    assert message["status"] == "pending"
+    assert message["status"] == "ack"  # delivered in the launch prompt, not inbox
     assert message["task_id"] == 1
     assert message["from_agent"] == "orchestrator"
 
@@ -179,6 +190,7 @@ def test_spawn_creates_pane_and_assigns_task(db, fake_herdr, templates, tmp_path
     launch = log.split("pane run w1:p2 :: ")[1]
     assert "--agent developer" in launch
     assert "dev-1" in launch
+    assert "Add OAuth2 login" in launch  # ticket delivered once, in the prompt
 
 
 def test_spawn_without_up_fails(db, fake_herdr, templates, tmp_path):

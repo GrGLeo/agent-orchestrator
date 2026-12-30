@@ -16,11 +16,13 @@ agent-to-agent RPC, full audit trail, restart-safe.
 ## Milestones
 
 - **M1 (done)** — SQLite schema + `orch` message/task CLI, manual task flow.
-- **M2 (current)** — Interactive vibe agents in herdr workspaces (`orch up`,
+- **M2 (done)** — Interactive vibe agents in herdr workspaces (`orch up`,
   `orch spawn`), MCP tools for the orchestrator, an autopilot watcher
   (`orch watch`), plus an optional headless supervisor mode; heartbeats,
   leases, crash recovery.
-- **M3** — Reviewer + architect roles; full assign → implement → review loop.
+- **M3 (current)** — Task-change notifications, autonomous implemented →
+  review routing (`--auto-review`, `request_review`), reviewer + architect
+  loop, explicit `implemented` vs `done` statuses.
 - **M4** — `glab` integration: issue sync, MR creation, review comments.
 - **M5** — Hardening: dead-letter queue, retries, audit reporting.
 
@@ -82,6 +84,11 @@ How it fits together:
   it, `--focus` to switch to it), registers the agent, optionally sends it an
   `assign` message (`--task N` or `--prompt "ticket text"`), and launches
   `vibe --agent <role>` with your agent id in the initial prompt.
+- **Single delivery** — a spawned task's ticket is delivered **once**, in
+  the launch prompt (which now contains the full ticket text). Its `assign`
+  message is stored as `ack` (delivered), so neither the inbox nor the
+  watcher notifies about it again. Only *later* mail triggers inbox +
+  watcher nudges.
 - **Role templates** — `orch/templates/agents/*.toml` +
   `orch/templates/prompts/*.md`, installed into `~/.vibe/agents` and
   `~/.vibe/prompts` by `orch agent install-templates`. They tell each role
@@ -89,6 +96,23 @@ How it fits together:
   `task set-status`, …). Edit them and reinstall with `--force` to customize.
 - **You stay in the loop** — every tab is a real interactive vibe TUI; click
   into any tab and talk to that agent directly.
+
+### Agent lifecycle (stop / respawn)
+
+Workers don't stay open when idle:
+
+- `orch agent list` — show agents, roles, statuses, and tabs.
+- `orch agent stop --agent dev-1` — closes the herdr tab and marks the
+  agent `stopped`; its workspaces row is removed so the watcher ignores it
+  (no `offline` alarms). MCP equivalent: `stop_agent(agent_id)`.
+- Agents with active (`assigned`/`in_progress`) tasks refuse to stop unless
+  `--force`, which requeues those tasks as `open`.
+- Respawn the same id anytime: `orch spawn --agent dev-1 --role developer
+  --task N` revives it in a fresh tab (`status = idle`). So dev-1 and dev-2
+  can independently alternate between alive and stopped as work comes and
+  goes.
+- The orchestrator prompt instructs it to close idle dev/reviewer tabs
+  after tasks complete; developers and reviewers report when they're idle.
 
 ### MCP integration (orchestrator → agents)
 
@@ -120,13 +144,23 @@ Interactive vibe TUIs only act when prompted, so the watcher closes the
 loop between panes:
 
 ```bash
-# Opt-in: let role agents run tools without approval prompts
+# Opt-in: launch agents without tool approval prompts
 # (security-relevant — only use in workspaces you trust)
-uv run orch agent install-templates --auto-approve --force
+uv run orch up --cwd ~/code/my-project --auto-approve
+uv run orch spawn --agent dev-1 --role developer --task 1 --auto-approve
+# MCP equivalent: spawn_agent(..., auto_approve=true)
+# Headless mode: orch worker run ... --auto-approve
+# Alternative: bake it into the templates with
+#   orch agent install-templates --auto-approve --force
 
 # Start the autopilot loop
-uv run orch watch
+uv run orch watch --auto-review
 ```
+
+`--auto-approve` maps to vibe's native `--auto-approve`/`--yolo` flag
+(verified on vibe 2.23.2): all tool calls are approved for that session.
+Existing sessions keep their old permissions — relaunch them with the flag
+to change that.
 
 - Every `--interval` seconds (default 5), the watcher checks each agent pane
   with `herdr pane get`: live panes get a heartbeat (and are marked `idle`
@@ -140,6 +174,18 @@ uv run orch watch
   `result` prompts the orchestrator to keep the workflow moving.
 - Options: `--agents dev-1,rev-1` to limit scope, `--no-nudge-orchestrator`,
   `--once` for a single tick.
+- **Task-change notifications** — the watcher also polls the tasks table.
+  First sight of a task only records a baseline; after that, any
+  status/assignee change logs a `watch.task_changed` event and nudges the
+  orchestrator with the task id and transition (e.g. `in_progress ->
+  implemented`), so it can act without you.
+- **`--auto-review`** — on a transition to `implemented`, the watcher routes
+  the task to review itself: picks a reviewer, sends a `review.request`
+  message, moves the task to `in_review`, and the reviewer is nudged in the
+  same tick. If no reviewer exists, it only notifies the orchestrator. Final
+  `done` (approved) never triggers another review.
+- **Manual routing** — `orch task request-review --id N [--reviewer ID]` and
+  the MCP tool `request_review(task_id, ...)` do the same routing on demand.
 - Limits: a nudge is just input — the agent still decides what to do, and
   without `--auto-approve` it may stop at tool approval prompts. The watcher
   does not auto-requeue interactive agents' tasks (that exists for headless
@@ -153,7 +199,7 @@ The headless execution path is still available for unattended work:
   `orch worker run` in the agent's herdr pane for pending `assign` messages.
 - **`orch worker run`** — runs `vibe -p ... --workdir <cwd> --trust --output
   json` for one assign message, heartbeats and extends the task lease, posts
-  a `result` message, marks the task `done`/`blocked`; full output in
+  a `result` message, marks the task `implemented`/`blocked`; full output in
   `<cwd>/.orch/*.log` (registered as artifacts).
 - **`orch task requeue`** — crash recovery: expired leases reopen the task
   and reset its assign message to `pending` so work is relaunched (also runs
@@ -161,7 +207,26 @@ The headless execution path is still available for unattended work:
   the worker may have started anyway; it is logged as
   `supervisor.launch_failed` and recovered through the lease.
 - **`orch init` is idempotent** — re-run it after upgrading to migrate an
-  existing database (M2 adds `workspaces`).
+  existing database (M2 adds `workspaces`; M3 rebuilds `tasks` to add the
+  `implemented` status). Existing rows are preserved; note that pre-M3
+  `done` tasks are treated as approved, so move any awaiting-review tasks
+  to `implemented` manually.
+
+## Task statuses
+
+| Status | Meaning |
+|---|---|
+| `open` | Created or requeued, waiting for work |
+| `assigned` | Claimed by a headless worker with a lease |
+| `in_progress` | Actively being implemented or revised |
+| `implemented` | **Code-complete, awaiting review** (dev marks this) |
+| `in_review` | Review requested / underway |
+| `done` | **Reviewed and approved** (final) |
+| `blocked` | Cannot proceed (manual or worker failure) |
+
+Typical flow: `open → in_progress → implemented → in_review → done`.
+Changes requested sends the task back to `in_progress`. Auto-review triggers
+only on `implemented`, never on final `done`.
 
 ## Design notes
 
@@ -177,5 +242,5 @@ The headless execution path is still available for unattended work:
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (34 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (58 tests, fake herdr/vibe — no real services needed)
 ```

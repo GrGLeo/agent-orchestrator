@@ -99,7 +99,9 @@ def do_watch(db, fake_herdr):
     result = run_cli(db, "watch", "--once",
                      "--herdr-binary", fake_herdr["binary"])
     assert result.exit_code == 0, output(result)
-    return json.loads(output(result))
+    parsed = json.loads(output(result))
+    assert parsed["bus_errors"] == [], parsed["bus_errors"]
+    return parsed
 
 
 def fetch_one(db, query, params=()):

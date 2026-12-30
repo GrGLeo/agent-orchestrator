@@ -233,6 +233,16 @@ def test_mcp_install_refuses_table_format_mcp_servers(db, tmp_path):
     assert config.read_text() == original  # untouched
 
 
+def test_mcp_install_refuses_inline_mcp_servers_key(db, tmp_path):
+    config = tmp_path / "config.toml"
+    original = 'mcp_servers = []\nactive_model = "devstral"\n'
+    config.write_text(original)
+    result = run_cli(db, "mcp", "install", "--config-file", str(config))
+    assert result.exit_code != 0
+    assert "inline key" in output(result)
+    assert config.read_text() == original
+
+
 def test_mcp_install_refuses_invalid_existing_toml(db, tmp_path):
     config = tmp_path / "config.toml"
     original = "this is not = valid = toml\n"

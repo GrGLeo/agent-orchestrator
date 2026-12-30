@@ -251,9 +251,27 @@ def install_mcp_config(config_path: Path, db_path: str,
     original on any error).
     """
     original = config_path.read_text() if config_path.exists() else ""
-    if original.strip():
+    text = re.sub(
+        rf"\n?{re.escape(CONFIG_BEGIN)}\n.*?{re.escape(CONFIG_END)}\n?",
+        "\n", original, flags=re.S,
+    )
+    if re.search(r"(?m)^\s*mcp_servers\s*=", text):
+        raise ValueError(
+            f"{config_path} already defines 'mcp_servers' as an inline key"
+            " (mcp_servers = ...). TOML forbids combining that with"
+            " [[mcp_servers]] blocks, so nothing was written. Remove the"
+            " inline key (or merge your servers into it manually) and"
+            " re-run 'orch mcp install'."
+        )
+    if re.search(r"(?m)^\s*\[mcp_servers\]", text):
+        raise ValueError(
+            f"{config_path} defines '[mcp_servers]' as a table, not an"
+            " array of tables ([[mcp_servers]]). Nothing was written;"
+            " adjust that section manually and re-run the installer."
+        )
+    if text.strip():
         try:
-            existing = tomllib.loads(original)
+            existing = tomllib.loads(text)
         except tomllib.TOMLDecodeError as e:
             raise ValueError(
                 f"existing config {config_path} is invalid TOML: {e}"
@@ -261,16 +279,10 @@ def install_mcp_config(config_path: Path, db_path: str,
         servers = existing.get("mcp_servers")
         if servers is not None and not isinstance(servers, list):
             raise ValueError(
-                f"{config_path} defines 'mcp_servers' as a table, not an"
-                " array of tables ([[mcp_servers]]). This installer only"
-                " supports the array-of-tables format; your vibe version"
-                " may use a different schema. Nothing was written."
+                f"{config_path} defines 'mcp_servers' in an unsupported"
+                " format. Nothing was written."
             )
     block = mcp_config_block(db_path, bin_dir)
-    text = re.sub(
-        rf"\n?{re.escape(CONFIG_BEGIN)}\n.*?{re.escape(CONFIG_END)}\n?",
-        "\n", original, flags=re.S,
-    )
     separator = "\n\n" if text.strip() else ""
     new_text = text.rstrip() + separator + block
     try:

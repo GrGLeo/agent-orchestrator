@@ -221,3 +221,23 @@ def test_mcp_install_config(db, tmp_path):
     result = run_cli(db, "mcp", "install", "--config-file", str(config))
     assert result.exit_code == 0, output(result)
     assert config.read_text().count(CONFIG_BEGIN) == 1  # replaced, not duplicated
+
+
+def test_mcp_install_refuses_table_format_mcp_servers(db, tmp_path):
+    config = tmp_path / "config.toml"
+    original = '[mcp_servers]\nmy-server = { command = "other" }\n'
+    config.write_text(original)
+    result = run_cli(db, "mcp", "install", "--config-file", str(config))
+    assert result.exit_code != 0
+    assert "array of tables" in output(result)
+    assert config.read_text() == original  # untouched
+
+
+def test_mcp_install_refuses_invalid_existing_toml(db, tmp_path):
+    config = tmp_path / "config.toml"
+    original = "this is not = valid = toml\n"
+    config.write_text(original)
+    result = run_cli(db, "mcp", "install", "--config-file", str(config))
+    assert result.exit_code != 0
+    assert "invalid TOML" in output(result)
+    assert config.read_text() == original

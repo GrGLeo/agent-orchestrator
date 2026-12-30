@@ -9,6 +9,7 @@ prompts/tickets, and let any agent read its inbox and reply.
 import json
 import os
 import re
+import tomllib
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -243,18 +244,44 @@ def mcp_config_block(db_path: str, bin_dir: Optional[Path] = None) -> str:
 
 def install_mcp_config(config_path: Path, db_path: str,
                        bin_dir: Optional[Path] = None) -> str:
-    """Write or replace the managed [[mcp_servers]] block in vibe's config."""
+    """Write or replace the managed [[mcp_servers]] block in vibe's config.
+
+    Refuses to touch configs whose mcp_servers uses another format, and
+    validates the result with tomllib before writing (restoring the
+    original on any error).
+    """
+    original = config_path.read_text() if config_path.exists() else ""
+    if original.strip():
+        try:
+            existing = tomllib.loads(original)
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(
+                f"existing config {config_path} is invalid TOML: {e}"
+            )
+        servers = existing.get("mcp_servers")
+        if servers is not None and not isinstance(servers, list):
+            raise ValueError(
+                f"{config_path} defines 'mcp_servers' as a table, not an"
+                " array of tables ([[mcp_servers]]). This installer only"
+                " supports the array-of-tables format; your vibe version"
+                " may use a different schema. Nothing was written."
+            )
     block = mcp_config_block(db_path, bin_dir)
-    text = ""
-    if config_path.exists():
-        text = config_path.read_text()
-        text = re.sub(
-            rf"\n?{re.escape(CONFIG_BEGIN)}\n.*?{re.escape(CONFIG_END)}\n?",
-            "\n", text, flags=re.S,
+    text = re.sub(
+        rf"\n?{re.escape(CONFIG_BEGIN)}\n.*?{re.escape(CONFIG_END)}\n?",
+        "\n", original, flags=re.S,
+    )
+    separator = "\n\n" if text.strip() else ""
+    new_text = text.rstrip() + separator + block
+    try:
+        tomllib.loads(new_text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(
+            f"refusing to write an invalid config to {config_path}: {e}"
+            "; original file left unchanged"
         )
     config_path.parent.mkdir(parents=True, exist_ok=True)
-    separator = "\n\n" if text.strip() else ""
-    config_path.write_text(text.rstrip() + separator + block)
+    config_path.write_text(new_text)
     return block
 
 

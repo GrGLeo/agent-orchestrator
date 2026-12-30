@@ -661,7 +661,10 @@ def mcp_install(
     """Register the agent-orchestrator MCP server in vibe's config.toml."""
     from .mcp_server import install_mcp_config
 
-    block = install_mcp_config(config_file, get_db(ctx), bin_dir)
+    try:
+        block = install_mcp_config(config_file, get_db(ctx), bin_dir)
+    except ValueError as e:
+        fail(str(e))
     typer.echo(f"wrote MCP config to {config_file}:\n{block}")
     typer.echo("Restart vibe to load the agent-orchestrator MCP tools.")
 

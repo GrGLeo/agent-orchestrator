@@ -16,6 +16,7 @@ from typing import Optional
 
 from mcp.server.fastmcp import FastMCP
 
+from .bus import send_wake
 from .db import connect, init_db, iso, utcnow
 from .interactive import (
     DEFAULT_AGENTS_DIR,
@@ -71,7 +72,7 @@ def spawn_agent(
     `task_id`, a task is created from the prompt first — one call creates a
     dev and sends it the ticket. Roles: developer, reviewer, architect.
     """
-    return _spawn_agent(
+    result = _spawn_agent(
         _db_path(), agent_id, role, task_id=task_id, prompt=prompt,
         label=label, focus=focus, auto_approve=auto_approve,
         herdr_binary=herdr_binary,
@@ -79,6 +80,8 @@ def spawn_agent(
         agents_dir=Path(agents_dir) if agents_dir else DEFAULT_AGENTS_DIR,
         prompts_dir=Path(prompts_dir) if prompts_dir else DEFAULT_PROMPTS_DIR,
     )
+    send_wake(_db_path(), "mcp:spawn_agent")
+    return result
 
 
 @mcp.tool()
@@ -90,9 +93,11 @@ def stop_agent(agent_id: str, force: bool = False,
     refuse to stop unless force=true, which requeues those tasks.
     """
     try:
-        return _stop_agent(_db_path(), agent_id, herdr_binary, force)
+        result = _stop_agent(_db_path(), agent_id, herdr_binary, force)
     except InteractiveError as e:
         raise ValueError(str(e))
+    send_wake(_db_path(), "mcp:stop_agent")
+    return result
 
 
 @mcp.tool()
@@ -112,6 +117,7 @@ def create_task(title: str, spec: str = "",
                 " VALUES (?, 'orchestrator', 'task.created', ?)",
                 (task_id, title),
             )
+        send_wake(_db_path(), "mcp:create_task")
         return {"task_id": task_id, "title": title, "status": "open"}
     finally:
         conn.close()
@@ -148,6 +154,7 @@ def send_message(from_agent: str, to_agent: str, type: str, body: str,
                 " VALUES (?, ?, 'message.sent', ?)",
                 (task_id, from_agent, f"{type} -> {to_agent} (message {message_id})"),
             )
+        send_wake(_db_path(), "mcp:send_message")
         return {"message_id": message_id, "thread_id": thread, "duplicate": False}
     finally:
         conn.close()
@@ -181,6 +188,7 @@ def ack_message(message_id: int, done: bool = False) -> str:
             ).fetchone()
             if row is None:
                 raise ValueError(f"message {message_id} not found")
+        send_wake(_db_path(), "mcp:ack_message")
         return f"message {message_id} marked {status}"
     finally:
         conn.close()
@@ -208,7 +216,7 @@ def list_tasks(status: Optional[str] = None) -> dict:
 @mcp.tool()
 def set_task_status(task_id: int, status: str,
                     actor: str = "orchestrator") -> str:
-    """Set a task status (open, assigned, in_progress, in_review, done, blocked)."""
+    """Set a task status (open, assigned, in_progress, implemented, in_review, done, blocked)."""
     if status not in TASK_STATUSES:
         raise ValueError(f"invalid status '{status}'; expected one of {TASK_STATUSES}")
     conn = _connect()
@@ -225,6 +233,7 @@ def set_task_status(task_id: int, status: str,
                 " VALUES (?, ?, 'task.status_changed', ?)",
                 (task_id, actor, status),
             )
+        send_wake(_db_path(), "mcp:set_task_status")
         return f"task {task_id} -> {status}"
     finally:
         conn.close()
@@ -238,8 +247,10 @@ def request_review(task_id: int, reviewer_id: Optional[str] = None,
     conn = _connect()
     try:
         with conn:
-            return _request_review(conn, task_id, reviewer_id=reviewer_id,
-                                   body=body)
+            result = _request_review(conn, task_id, reviewer_id=reviewer_id,
+                                     body=body)
+        send_wake(_db_path(), "mcp:request_review")
+        return result
     except ReviewError as e:
         raise ValueError(str(e))
     finally:

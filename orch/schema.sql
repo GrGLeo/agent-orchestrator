@@ -76,6 +76,124 @@ CREATE TABLE IF NOT EXISTS task_watch_state (
     updated_at    TEXT
 );
 
+CREATE TABLE IF NOT EXISTS outbox (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_type  TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS bus_state (
+    id             INTEGER PRIMARY KEY CHECK (id = 1),
+    last_outbox_id INTEGER NOT NULL DEFAULT 0
+);
+
+INSERT OR IGNORE INTO bus_state (id, last_outbox_id) VALUES (1, 0);
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_created_outbox
+AFTER INSERT ON tasks
+BEGIN
+    INSERT INTO outbox (event_type, payload_json) VALUES (
+        'task.created',
+        json_object(
+            'v', 1,
+            'type', 'task.created',
+            'ts', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            'source', COALESCE(NEW.assignee, 'orchestrator'),
+            'task_id', NEW.id,
+            'thread_id', 'task-' || NEW.id,
+            'data', json_object(
+                'title', NEW.title,
+                'status', NEW.status,
+                'assignee', NEW.assignee
+            )
+        )
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_changed_outbox
+AFTER UPDATE OF status, assignee ON tasks
+FOR EACH ROW
+WHEN NEW.status != OLD.status OR NEW.assignee IS NOT OLD.assignee
+BEGIN
+    INSERT INTO outbox (event_type, payload_json) VALUES (
+        CASE WHEN NEW.status != OLD.status
+             THEN 'task.status_changed'
+             ELSE 'task.assignee_changed' END,
+        json_object(
+            'v', 1,
+            'type', CASE WHEN NEW.status != OLD.status
+                         THEN 'task.status_changed'
+                         ELSE 'task.assignee_changed' END,
+            'ts', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            'source', COALESCE(NEW.assignee, OLD.assignee, 'orchestrator'),
+            'task_id', NEW.id,
+            'thread_id', 'task-' || NEW.id,
+            'data', json_object(
+                'from', OLD.status,
+                'to', NEW.status,
+                'from_assignee', OLD.assignee,
+                'assignee', NEW.assignee
+            )
+        )
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_created_outbox
+AFTER INSERT ON messages
+BEGIN
+    INSERT INTO outbox (event_type, payload_json) VALUES (
+        'message.created',
+        json_object(
+            'v', 1,
+            'type', 'message.created',
+            'ts', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            'source', NEW.from_agent,
+            'task_id', NEW.task_id,
+            'thread_id', NEW.thread_id,
+            'data', json_object(
+                'message_id', NEW.id,
+                'from', NEW.from_agent,
+                'to', NEW.to_agent,
+                'message_type', NEW.type,
+                'status', NEW.status
+            )
+        )
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_agents_registered_outbox
+AFTER INSERT ON agents
+BEGIN
+    INSERT INTO outbox (event_type, payload_json) VALUES (
+        'agent.registered',
+        json_object(
+            'v', 1,
+            'type', 'agent.registered',
+            'ts', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            'source', NEW.id,
+            'data', json_object('role', NEW.role, 'status', NEW.status)
+        )
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_agents_status_outbox
+AFTER UPDATE OF status ON agents
+FOR EACH ROW
+WHEN NEW.status != OLD.status
+BEGIN
+    INSERT INTO outbox (event_type, payload_json) VALUES (
+        'agent.status_changed',
+        json_object(
+            'v', 1,
+            'type', 'agent.status_changed',
+            'ts', strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+            'source', NEW.id,
+            'data', json_object('from', OLD.status, 'to', NEW.status)
+        )
+    );
+END;
+
 CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (to_agent, status);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);

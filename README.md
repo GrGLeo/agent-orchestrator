@@ -20,11 +20,13 @@ agent-to-agent RPC, full audit trail, restart-safe.
   `orch spawn`), MCP tools for the orchestrator, an autopilot watcher
   (`orch watch`), plus an optional headless supervisor mode; heartbeats,
   leases, crash recovery.
-- **M3 (current)** — Task-change notifications, autonomous implemented →
+- **M3 (done)** — Task-change notifications, autonomous implemented →
   review routing (`--auto-review`, `request_review`), reviewer + architect
   loop, explicit `implemented` vs `done` statuses.
-- **M4** — `glab` integration: issue sync, MR creation, review comments.
-- **M5** — Hardening: dead-letter queue, retries, audit reporting.
+- **M4 (current)** — Structured JSON event bus: transactional SQLite outbox,
+  Unix socket wakeups, replay/deduplication, and fallback polling.
+- **M5** — `glab` integration: issue sync, MR creation, review comments.
+- **M6** — Hardening: dead-letter queue, retries, audit reporting.
 
 ## M1 quickstart (manual CLI flow)
 
@@ -168,7 +170,30 @@ Existing sessions keep their old permissions — relaunch them with the flag
 to change that. If you only need unattended file edits, the developer
 template already allows them; full `--auto-approve` is optional.
 
-- Every `--interval` seconds (default 5), the watcher checks each agent pane
+### JSON event bus (outbox + Unix socket)
+
+- SQLite triggers insert **versioned JSON event envelopes** into the
+  `outbox` table in the same transaction as each task/message/agent
+  mutation. Events include `task.status_changed`, `message.created`,
+  `review.requested`, and agent lifecycle events; payloads reference task,
+  message, and agent IDs rather than stale pane/tab IDs.
+- After a successful commit, CLI and MCP mutations send a newline-delimited
+  JSON wakeup to a **local Unix stream socket** (default
+  `~/.orch/bus-<db-hash>.sock`, override with `ORCH_BUS_SOCK` or
+  `--bus-sock`). The socket is mode `0600`; no network listener is created.
+  This transport is Unix-only (Linux/macOS); use `--no-bus` on platforms
+  without `AF_UNIX`. Event payloads use SQLite JSON functions, standard in
+  current Python/SQLite builds.
+- The watcher waits on the socket with `select`, then consumes outbox rows
+  in ID order. `bus_state.last_outbox_id` provides replay after downtime;
+  shared watch state makes live events and fallback polling idempotent.
+  Handlers drain events generated during a tick (such as auto-review)
+  before sleeping again.
+- The interval poll remains as a safety net for liveness and missed
+  wakeups. `--no-bus` disables the socket listener; `--once` processes the
+  outbox without opening one.
+
+- As a fallback and for liveness, every `--interval` seconds (default 5), the watcher checks each agent pane
   with `herdr pane get`: live panes get a heartbeat (and are marked `idle`
   again if they were `offline`); dead panes mark the agent `offline` and log
   a `watch.offline` event.
@@ -179,9 +204,9 @@ template already allows them; full `--auto-approve` is optional.
   mail triggers a new nudge. This works for the orchestrator too, so a dev's
   `result` prompts the orchestrator to keep the workflow moving.
 - Options: `--agents dev-1,rev-1` to limit scope, `--no-nudge-orchestrator`,
-  `--once` for a single tick.
-- **Task-change notifications** — the watcher also polls the tasks table.
-  First sight of a task only records a baseline; after that, any
+  `--once` for a single tick, `--bus-sock PATH`, `--no-bus`.
+- **Task-change notifications** — outbox events and the fallback poll detect
+  task changes. First sight of a task only records a baseline; after that, any
   status/assignee change logs a `watch.task_changed` event and nudges the
   orchestrator with the task id and transition (e.g. `in_progress ->
   implemented`), so it can act without you.
@@ -248,5 +273,5 @@ only on `implemented`, never on final `done`.
 
 ```bash
 uv sync        # install project + dev dependencies
-uv run pytest  # run the test suite (59 tests, fake herdr/vibe — no real services needed)
+uv run pytest  # run the test suite (66 tests, fake herdr/vibe + real local Unix sockets)
 ```

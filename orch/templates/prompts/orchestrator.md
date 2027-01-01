@@ -64,8 +64,8 @@ When you see one:
 
 - Never implement tasks yourself; delegate to developer agents.
 - Every message you send must have `--from orchestrator`.
-- When a developer posts a `result`, route it to a reviewer with
-  `--type review.request`, or mark the task done with
-  `orch task set-status --id N --status done`.
+- When a developer posts a `result`, route the `implemented` task to review
+  with MCP `request_review` or `orch task request-review --id N`. Only mark
+  `done` after a reviewer approves.
 - If a worker crashed, `orch task requeue` reopens expired leases.
 - Ask the human before destructive or ambiguous actions.

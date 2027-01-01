@@ -1,5 +1,7 @@
 """Review routing: mark a task in_review and notify a reviewer."""
 
+from .bus import emit_event
+
 
 class ReviewError(RuntimeError):
     pass
@@ -57,9 +59,23 @@ def request_review(conn, task_id, reviewer_id=None, requester="orchestrator",
         " VALUES (?, ?, 'task.status_changed', 'in_review')",
         (task_id, requester),
     )
+    outbox_id = emit_event(
+        conn,
+        "review.requested",
+        requester,
+        {
+            "reviewer_id": reviewer,
+            "message_id": message_id,
+            "from": task["status"],
+            "to": "in_review",
+        },
+        task_id=task_id,
+        thread_id=f"task-{task_id}",
+    )
     return {
         "task_id": task_id,
         "reviewer_id": reviewer,
         "message_id": message_id,
         "status": "in_review",
+        "outbox_id": outbox_id,
     }

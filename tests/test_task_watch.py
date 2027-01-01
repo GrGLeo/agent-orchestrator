@@ -1,11 +1,15 @@
 import json
+import threading
+import time
 
 import pytest
 from typer.testing import CliRunner
 
+from orch.bus import send_wake
 from orch.cli import app
 from orch.db import connect
 from orch.interactive import install_templates
+from orch.watch import run_watch
 
 runner = CliRunner()
 
@@ -99,7 +103,9 @@ def do_watch(env, *argv):
     result = run_cli(env["db"], "watch", "--once",
                      "--herdr-binary", env["herdr"], *argv)
     assert result.exit_code == 0, output(result)
-    return json.loads(output(result))
+    parsed = json.loads(output(result))
+    assert parsed["bus_errors"] == [], parsed["bus_errors"]
+    return parsed
 
 
 def fetch_one(env, query, params=()):
@@ -214,3 +220,85 @@ def test_request_review_cli(env):
     result = run_cli(env["db"], "task", "request-review", "--id", "99")
     assert result.exit_code != 0
     assert "task 99 not found" in output(result)
+
+
+def wait_for(predicate, timeout=4.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_outbox_replays_events_after_watcher_downtime(env):
+    setup_dev_and_task(env)
+    do_spawn(env, "--agent", "rev-1", "--role", "reviewer")
+    do_watch(env)
+    run_cli(env["db"], "task", "set-status", "--id", "1",
+            "--status", "implemented", "--actor", "dev-1")
+
+    # No watcher is running: the event is durable but not yet acted on.
+    task = fetch_one(env, "SELECT * FROM tasks WHERE id = 1")
+    assert task["status"] == "implemented"
+
+    result = do_watch(env, "--auto-review")
+    assert result["bus_events"] >= 1
+    assert len(result["reviews_requested"]) == 1
+    task = fetch_one(env, "SELECT * FROM tasks WHERE id = 1")
+    assert task["status"] == "in_review"
+
+    # Replay is idempotent: the next tick has no new outbox rows and does
+    # not request another review.
+    result = do_watch(env, "--auto-review")
+    assert result["bus_events"] == 0
+    assert result["reviews_requested"] == []
+
+
+def test_socket_wakeup_beats_long_poll_interval(env, monkeypatch):
+    setup_dev_and_task(env)
+    do_spawn(env, "--agent", "rev-1", "--role", "reviewer")
+    do_watch(env)
+    sock = env["cwd"] / "bus.sock"
+    monkeypatch.setenv("ORCH_BUS_SOCK", str(sock))
+    stop = threading.Event()
+    errors = []
+
+    def target():
+        try:
+            run_watch(
+                str(env["db"]), interval=60.0,
+                herdr_binary=env["herdr"], auto_review=True,
+                stop_event=stop,
+            )
+        except Exception as e:  # pragma: no cover - asserted below
+            errors.append(e)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    try:
+        ready = wait_for(
+            lambda: sock.exists()
+            and send_wake(str(env["db"]), source="test-ready")
+        )
+        assert ready, "watcher socket did not start"
+
+        run_cli(env["db"], "task", "set-status", "--id", "1",
+                "--status", "implemented", "--actor", "dev-1")
+
+        # The poll interval is 60s; only the socket wakeup can make this
+        # complete within the timeout.
+        assert wait_for(
+            lambda: fetch_one(
+                env, "SELECT status FROM tasks WHERE id = 1"
+            )["status"] == "in_review"
+        ), "socket wakeup did not trigger outbox processing"
+        message = fetch_one(
+            env, "SELECT * FROM messages WHERE type = 'review.request'"
+        )
+        assert message["to_agent"] == "rev-1"
+    finally:
+        stop.set()
+        thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert errors == []

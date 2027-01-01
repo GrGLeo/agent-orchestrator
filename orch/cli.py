@@ -9,6 +9,7 @@ from typing import Optional
 
 import typer
 
+from .bus import send_wake
 from .db import DEFAULT_LEASE_SECONDS, connect, init_db, iso, utcnow
 from .herdr import HerdrClient, HerdrError
 from .interactive import (
@@ -202,6 +203,7 @@ def create(
         )
         task_id = cur.lastrowid
         log_event(conn, actor, "task.created", task_id, title)
+    send_wake(get_db(ctx), "cli:task.create")
     typer.echo(f"created task {task_id}: {title}")
 
 
@@ -280,6 +282,7 @@ def claim(
         conn.commit()
     finally:
         conn.close()
+    send_wake(get_db(ctx), "cli:task.claim")
     typer.echo(f"claimed task {task['id']}: {task['title']} (lease {lease}s)")
 
 
@@ -340,6 +343,7 @@ def send(
             conn, from_agent, "message.sent", task,
             f"{type.value} -> {to} (message {cur.lastrowid})",
         )
+    send_wake(get_db(ctx), "cli:message.send")
     typer.echo(f"sent message {cur.lastrowid} ({type.value}) to '{to}' on thread {thread_id}")
 
 
@@ -388,6 +392,7 @@ def ack(
             conn, row["to_agent"], f"message.{status}", row["task_id"],
             f"message {id} ({row['type']})",
         )
+    send_wake(get_db(ctx), "cli:message.ack")
     typer.echo(f"message {id} marked {status}")
 
 
@@ -420,6 +425,7 @@ def requeue_tasks(ctx: typer.Context):
     """Requeue tasks whose lease expired (e.g. crashed workers)."""
     with closing(get_conn(ctx)) as conn, conn:
         task_ids = requeue_expired(conn)
+    send_wake(get_db(ctx), "cli:task.requeue")
     if task_ids:
         typer.echo(f"requeued tasks: {task_ids}")
     else:
@@ -459,6 +465,7 @@ def workspace_create(
             (agent, ids["workspace_id"], ids["tab_id"], ids["pane_id"], str(cwd)),
         )
         log_event(conn, agent, "workspace.created", detail=ids["workspace_id"])
+    send_wake(get_db(ctx), "cli:workspace.create")
     typer.echo(
         f"workspace {ids['workspace_id']} registered for '{agent}'"
         f" (pane {ids['pane_id']}, cwd {cwd})"
@@ -520,6 +527,7 @@ def worker_run(
         )
     except WorkerError as e:
         fail(str(e))
+    send_wake(get_db(ctx), "cli:worker.run")
     typer.echo(
         f"worker finished: result {result['result_id']},"
         f" exit {result['exit_code']}, task {result['status']}"
@@ -555,6 +563,7 @@ def agent_stop(
         result = stop_agent(get_db(ctx), agent, herdr_binary, force)
     except (InteractiveError, HerdrError) as e:
         fail(str(e))
+    send_wake(get_db(ctx), "cli:agent.stop")
     typer.echo(
         f"agent '{agent}' stopped (tab {result['tab_id']} closed)"
         + (f"; requeued tasks {result['requeued_tasks']}"
@@ -597,6 +606,7 @@ def task_set_status(
         if row is None:
             fail(f"task {id} not found")
         log_event(conn, actor, "task.status_changed", id, status.value)
+    send_wake(get_db(ctx), "cli:task.set-status")
     typer.echo(f"task {id} -> {status.value}")
 
 
@@ -652,6 +662,7 @@ def up(
             fail(str(e))
     finally:
         conn.close()
+    send_wake(get_db(ctx), "cli:up")
     typer.echo(
         f"workspace {ids['workspace_id']} ready; orchestrator starting"
         f" in pane {ids['pane_id']}"
@@ -689,6 +700,7 @@ def spawn(
         )
     except (InteractiveError, HerdrError) as e:
         fail(str(e))
+    send_wake(get_db(ctx), "cli:spawn")
     typer.echo(
         f"agent '{result['agent_id']}' ({result['role']}) started in tab"
         f" {result['tab_id']} (pane {result['pane_id']})"
@@ -714,6 +726,7 @@ def task_request_review(
         fail(str(e))
     finally:
         conn.close()
+    send_wake(get_db(ctx), "cli:task.request-review")
     typer.echo(
         f"task {id} -> in_review; review requested from"
         f" {result['reviewer_id']} (message {result['message_id']})"
@@ -767,8 +780,15 @@ def watch(
         False, "--auto-review",
         help="Automatically send implemented tasks to a reviewer (in_review + review.request)",
     ),
+    bus_sock: Optional[str] = typer.Option(
+        None, "--bus-sock",
+        help="Unix socket for JSON wakeups (default: ORCH_BUS_SOCK or ~/.orch/bus-<db>.sock)",
+    ),
+    no_bus: bool = typer.Option(
+        False, "--no-bus", help="Disable socket wakeups; poll the outbox only",
+    ),
 ):
-    """Autopilot: heartbeat panes, nudge on new mail and task changes."""
+    """Autopilot: JSON outbox/socket wakeups plus fallback polling."""
     import json as jsonlib
 
     from .watch import WatchError, run_watch
@@ -780,6 +800,8 @@ def watch(
             herdr_binary=herdr_binary, only_agent_ids=agent_ids,
             nudge_orchestrator=not no_nudge_orchestrator,
             auto_review=auto_review,
+            bus_sock=bus_sock,
+            use_bus=not no_bus,
         )
     except WatchError as e:
         fail(str(e))

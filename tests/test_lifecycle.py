@@ -108,7 +108,9 @@ def do_watch(env):
     result = run_cli(env["db"], "watch", "--once",
                      "--herdr-binary", env["herdr"])
     assert result.exit_code == 0, output(result)
-    return json.loads(output(result))
+    parsed = json.loads(output(result))
+    assert parsed["bus_errors"] == [], parsed["bus_errors"]
+    return parsed
 
 
 def fetch_one(env, query, params=()):

@@ -1,6 +1,6 @@
 # ADR-0001: A deterministic workflow contract
 
-- Status: **Proposed — for discussion**
+- Status: **Accepted**
 - Date: 2027-01-01
 - Scope: workflow-contract milestone
 
@@ -28,9 +28,10 @@ before adding GitLab automation or more agent roles.
 Establish a **deterministic workflow contract owned by Rust and SQLite**. The
 contract owns assignment, task transitions, review entry, actor authority, and
 notification recipients. CLI, MCP, workers, and the watcher must all use the
-same contract; prompts may guide an agent's behavior but cannot override
-ratified rules. D1 below records whether the remaining transition and role
-rules are strictly enforced or advisory.
+same contract; prompts may guide an agent's behavior but cannot override the
+contract. Transition and role-authority rules are strictly enforced. Exceptional
+transitions require `--force` with the actor and reason recorded; R1–R3 are
+invariants and cannot be bypassed.
 
 Delivery remains **at-least-once**. Consumers must be idempotent, and duplicate
 active work must be suppressed by stable identities and transactional state.
@@ -86,7 +87,8 @@ existing fake-herdr suite remain part of the implementation's verification.
 - Spawn delivery records the active assignment as acknowledged and records its
   delivery channel, such as `launch_prompt`, in structured payload metadata.
 - `--force` is the explicit reassignment/redelivery operation. It supersedes
-  the old assignment instead of silently creating a duplicate.
+  the old assignment instead of silently creating a duplicate, but never
+  bypasses task-ownership or agent-capacity invariants.
 - Repeating an assignment or status command must not create another active
   notification for work already represented in the database.
 
@@ -109,7 +111,7 @@ open -> assigned/in_progress -> implemented -> in_review -> done
   reviewer identity and verdict event; the status alone is not proof of review.
 - `blocked` is an explicit state with a reason, not an idle or finished state.
 
-The proposed normal-transition table is:
+The enforced normal-transition table is:
 
 | Current state | Normal next states |
 | --- | --- |
@@ -227,7 +229,7 @@ represented as evidence of real vibe compatibility.
 3. Enforce assignment and notification invariants first, preserving the recent
    duplicate-delivery and self-notification fixes.
 4. Enforce the ratified transition/review rules with structured errors and the
-   explicitly chosen force policy.
+   recorded `--force` exception policy.
 5. Update prompts and user documentation to describe the enforced contract.
 6. Move to P1 observability and lifecycle hardening, then reconsider `glab`.
 
@@ -243,18 +245,9 @@ Each step should be independently reviewable; this is not a rewrite milestone.
   previous assignee's active assignment and releases capacity explicitly.
 - **R4:** automated real-herdr/vibe testing is outside this milestone. The user
   will perform vibe compatibility testing manually.
-
-## Remaining open decision
-
-### D1: Strict transitions and role authority
-
-**Recommendation:** adopt the rest of the table and role rules above strictly,
-with `--force` plus a recorded reason for exceptional transitions. The
-alternative is an advisory table that warns but still permits those transitions,
-which would be easier to adopt but would not prevent invalid workflow states.
-
-R1 and R2 are already ratified and are not reopened by this decision. D1 covers
-the remaining transitions and role-authority rules only.
+- **R5:** transition and role-authority rules are strict. Invalid operations
+  return structured errors; exceptional transitions require `--force` with the
+  actor and reason recorded. R1–R3 cannot be bypassed with `--force`.
 
 ## Success criteria
 
@@ -264,6 +257,8 @@ the remaining transitions and role-authority rules only.
   for one agent.
 - `open -> implemented` and review requests from states other than `implemented`
   are rejected with stable structured errors across CLI and MCP.
+- Other invalid transitions or role actions are also rejected; every forced
+  exception records its actor and reason.
 - `done` is reachable only through the ratified approval path, unless forced.
 - Existing local databases migrate additively and remain usable.
 
@@ -277,6 +272,8 @@ the remaining transitions and role-authority rules only.
   idempotent consumers and explicit deduplication.
 - **Another big-bang rewrite:** rejected. Apply the contract incrementally with
   characterization tests and reviewable steps.
+- **Advisory-only transitions and role authority:** rejected. Invalid operations
+  must be rejected, with only explicit recorded `--force` exceptions.
 - **Automated real-vibe harness in this milestone:** deferred at the user's
   request because of current implementation difficulty. Manual validation will
   be used instead; fake-herdr tests retain their existing regression role.

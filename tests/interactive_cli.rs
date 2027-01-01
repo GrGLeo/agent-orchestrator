@@ -372,3 +372,119 @@ fn orchestrator_implemented_still_triggers_auto_review() {
         "rev-1"
     );
 }
+
+#[test]
+fn manual_assign_before_spawn_is_delivered_only_once() {
+    let env = Env::new();
+    run_ok(
+        env.cmd()
+            .args(["agent", "register", "--id", "dev-1", "--role", "developer"]),
+    );
+    env.create_task("Python Calculator");
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "orchestrator",
+        "--to",
+        "dev-1",
+        "--type",
+        "assign",
+        "--task",
+        "1",
+        "--body",
+        "Build the calculator",
+    ]));
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM messages WHERE type = 'assign'"),
+        "pending"
+    );
+
+    env.spawn("dev-1", "developer", Some(1));
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM messages WHERE type = 'assign'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM messages WHERE type = 'assign'"),
+        "ack"
+    );
+    assert!(scalar(
+        &env.db,
+        "SELECT payload_json FROM messages WHERE type = 'assign'"
+    )
+    .contains("launch_prompt"));
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]));
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(!log.contains("[orch-watch] 1 pending message(s)"));
+    assert_eq!(log.matches("Ticket:").count(), 1);
+}
+
+#[test]
+fn manual_assign_after_spawn_is_suppressed() {
+    let env = Env::new();
+    env.create_task("Python Calculator");
+    env.spawn("dev-1", "developer", Some(1));
+    let output = run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "orchestrator",
+        "--to",
+        "dev-1",
+        "--type",
+        "assign",
+        "--task",
+        "1",
+        "--body",
+        "Duplicate ticket",
+    ]));
+    assert!(output.contains("duplicate suppressed"));
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM messages WHERE type = 'assign'"
+        ),
+        1
+    );
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]));
+}
+
+#[test]
+fn force_assign_supersedes_and_redelivers_intentionally() {
+    let env = Env::new();
+    env.create_task("Python Calculator");
+    env.spawn("dev-1", "developer", Some(1));
+    let output = run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "orchestrator",
+        "--to",
+        "dev-1",
+        "--type",
+        "assign",
+        "--task",
+        "1",
+        "--body",
+        "Revised requirements",
+        "--force",
+    ]));
+    assert!(output.contains("sent message 2"));
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM messages WHERE id = 1"),
+        "done"
+    );
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM messages WHERE id = 2"),
+        "pending"
+    );
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!(["dev-1"]));
+}

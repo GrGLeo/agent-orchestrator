@@ -218,6 +218,18 @@ pub struct SendOutcome {
     pub duplicate: bool,
 }
 
+pub fn active_assign(conn: &Connection, task_id: i64, to_agent: &str) -> Result<Option<Message>> {
+    Ok(conn
+        .query_row(
+            "SELECT * FROM messages WHERE task_id = ? AND to_agent = ? \
+             AND type = 'assign' AND status IN ('pending', 'ack') \
+             ORDER BY id DESC LIMIT 1",
+            (task_id, to_agent),
+            Message::from_row,
+        )
+        .optional()?)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn send_message(
     conn: &Connection,
@@ -229,6 +241,7 @@ pub fn send_message(
     thread_id: Option<&str>,
     payload_json: &str,
     idempotency_key: Option<&str>,
+    force: bool,
 ) -> Result<SendOutcome> {
     if !MESSAGE_TYPES.contains(&message_type) {
         bail!("invalid type '{message_type}'; expected one of {MESSAGE_TYPES:?}");
@@ -256,6 +269,25 @@ pub fn send_message(
                     thread_id: thread.clone(),
                     duplicate: true,
                 });
+            }
+        }
+        if message_type == "assign" {
+            if let Some(task_id) = task_id {
+                if let Some(existing) = active_assign(conn, task_id, to_agent)? {
+                    if !force {
+                        return Ok(SendOutcome {
+                            message_id: existing.id,
+                            thread_id: existing.thread_id,
+                            duplicate: true,
+                        });
+                    }
+                    conn.execute(
+                        "UPDATE messages SET status = 'done' WHERE task_id = ? \
+                         AND to_agent = ? AND type = 'assign' \
+                         AND status IN ('pending', 'ack')",
+                        (task_id, to_agent),
+                    )?;
+                }
             }
         }
         conn.execute(

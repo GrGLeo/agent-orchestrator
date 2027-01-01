@@ -80,6 +80,12 @@ Task statuses:
 Typical flow: `open → in_progress → implemented → in_review → done`.
 Requested changes return the task to `in_progress`.
 
+Assignment is deduplicated per task and agent. An active (`pending`/`ack`)
+`assign` message is not duplicated by another `message send --type assign`;
+interactive spawn reuses it and marks it `ack` with `delivery =
+"launch_prompt"`. Use `message send --type assign --force` only to supersede
+an active assignment and intentionally deliver a new one.
+
 ## Interactive agent lifecycle
 
 - `orch agent list` shows agents, statuses, and current tabs.

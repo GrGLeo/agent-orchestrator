@@ -59,6 +59,7 @@ pub fn tool_list() -> Value {
             "inputSchema": object_schema(json!({
                 "from_agent": string(), "to_agent": string(), "type": string(),
                 "body": string(), "task_id": integer(), "idempotency_key": string(),
+                "force": boolean(),
             }), &["from_agent", "to_agent", "type", "body"]),
         }),
         json!({
@@ -194,6 +195,7 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 None,
                 "{}",
                 optional_string(args, "idempotency_key"),
+                bool_arg(args, "force"),
             )?;
             serde_json::to_value(outcome)?
         }

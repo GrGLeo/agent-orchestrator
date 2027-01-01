@@ -5,8 +5,9 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
+use serde_json::json;
 
-use crate::core::{create_task, mark_task_seen};
+use crate::core::{active_assign, create_task, mark_task_seen};
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
     transaction, upsert_workspace, workspace_by_agent,
@@ -526,12 +527,35 @@ pub fn spawn_agent(
                 }
             });
             task_body = Some(body.clone());
-            conn.execute(
-                "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body, status) \
-                 VALUES (?, ?, 'orchestrator', ?, 'assign', ?, 'ack')",
-                (format!("task-{id}"), id, agent_id, &body),
-            )?;
-            assign_message_id = Some(conn.last_insert_rowid());
+            if let Some(existing) = active_assign(&conn, id, agent_id)? {
+                conn.execute(
+                    "UPDATE messages SET status = 'done' WHERE task_id = ? AND to_agent = ? \
+                     AND type = 'assign' AND status IN ('pending', 'ack') AND id != ?",
+                    (id, agent_id, existing.id),
+                )?;
+                conn.execute(
+                    "UPDATE messages SET status = 'ack', body = ?, payload_json = ? WHERE id = ?",
+                    (
+                        &body,
+                        json!({"delivery": "launch_prompt"}).to_string(),
+                        existing.id,
+                    ),
+                )?;
+                assign_message_id = Some(existing.id);
+            } else {
+                conn.execute(
+                    "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body, status, payload_json) \
+                     VALUES (?, ?, 'orchestrator', ?, 'assign', ?, 'ack', ?)",
+                    (
+                        format!("task-{id}"),
+                        id,
+                        agent_id,
+                        &body,
+                        json!({"delivery": "launch_prompt"}).to_string(),
+                    ),
+                )?;
+                assign_message_id = Some(conn.last_insert_rowid());
+            }
             conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (agent_id, id))?;
             log_event(
                 &conn,

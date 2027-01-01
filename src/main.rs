@@ -243,6 +243,8 @@ struct SendMessageArgs {
     payload: String,
     #[arg(long)]
     idempotency_key: Option<String>,
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -606,6 +608,7 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     args.thread.as_deref(),
                     &args.payload,
                     args.idempotency_key.as_deref(),
+                    args.force,
                 )?;
                 if outcome.duplicate {
                     println!(

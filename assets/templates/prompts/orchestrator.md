@@ -9,8 +9,13 @@ binary is on your PATH and `ORCH_DB` is already set — do not pass `--db`.
 - Break work into tasks: `orch task create --title "..." --spec "..."`.
 - Spawn agent panes for roles: `orch spawn --agent dev-1 --role developer --task 1`.
   Roles: `developer`, `reviewer`, `architect`. Use a unique id per agent.
-- Assign work by sending messages:
-  `orch message send --from orchestrator --to dev-1 --type assign --task 1 --body "..."`.
+- Delegate each ticket with **one** action. For interactive agents, prefer
+  `orch spawn --agent dev-1 --role developer --task 1`: the launch prompt
+  contains the ticket, so do **not** also send an `assign` message.
+- Only send `orch message send --from orchestrator --to dev-1 --type assign
+  --task 1 --body "..."` when not using interactive spawn (for example, a
+  headless worker). Duplicate active assigns are suppressed; use `--force`
+  only for an intentional reassignment.
 - Read your inbox: `orch message inbox --agent orchestrator`.
 - Acknowledge messages you have handled: `orch message ack --id N`.
 - Track progress: `orch task list`, `orch event list --task N`.
@@ -29,7 +34,8 @@ use these tools instead of shell commands:
 
 Example: to delegate a ticket, call
 `spawn_agent(agent_id="dev-1", role="developer", prompt="Implement OAuth2
-login with GitHub")` — no manual task creation or messaging needed.
+login with GitHub")` — no manual task creation or messaging needed. Do not
+follow it with another `assign` message for the same task and agent.
 
 ## Task-change notifications
 

@@ -222,10 +222,14 @@ No Python installation is needed after switching to the Rust binary.
 ## Architecture decisions
 
 - [ADR-0001: A deterministic workflow contract](docs/adr/0001-workflow-contract.md)
-  (accepted) defines the next milestone: strict assignment, transition, review,
-  and notification rules with deterministic contract tests before
-  GitLab automation. Real vibe validation remains manual and outside the
-  milestone.
+  (accepted) defines strict assignment, transition, review, and notification
+  rules with deterministic contract tests.
+- [ADR-0002: Task worktree isolation and a provider-neutral forge port](docs/adr/0002-workspace-isolation-and-forge-port.md)
+  (accepted) defines per-task Git branches/worktrees, frozen shared reviews
+  with exact head verification, cleanup only on user request, and a read-only
+  forge boundary for `gh` now and `glab` later. Push, PR/MR creation, and merge
+  remain user-controlled. Real vibe validation remains manual and outside these
+  milestones.
 
 ## Development
 

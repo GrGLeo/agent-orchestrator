@@ -1,0 +1,389 @@
+# ADR-0002: Task worktree isolation and a provider-neutral forge port
+
+- Status: **Proposed — for discussion**
+- Date: 2027-01-01
+- Scope: parallel workspace isolation, then GitHub integration with a GitLab-ready boundary
+
+## Context
+
+ADR-0001 made task ownership, capacity, transitions, review, and notifications
+deterministic. It did not isolate the files on which those tasks operate.
+Interactive agents currently default to the orchestrator's working directory,
+so two developers can edit the same source files, tests, and build artifacts at
+the same time. Prompt instructions cannot prevent those writes or produce a
+reliable review diff.
+
+Tasks also lack durable Git identity. The database records status, assignee,
+and messages, but not the base commit, task branch, worktree path, or exact
+commit reviewed. Respawning an agent or requesting another review therefore has
+no stable Git context to reuse.
+
+The next integration requirement is GitHub through `gh`, with GitLab through
+`glab` expected later. Calling either CLI directly from task, review, and
+notification code would couple the workflow to provider-specific commands,
+identifiers, and state models.
+
+## Decision
+
+Adopt two related but independently deliverable contracts:
+
+1. **Isolate every task in a dedicated Git branch and worktree**, with durable
+   task/branch/commit metadata and an exact commit for every review.
+2. **Introduce a narrow, provider-neutral forge port** before implementing
+   GitHub automation. `gh` is the first adapter; `glab` is a later adapter, not
+   a workflow rewrite.
+
+Deliver workspace isolation first. Define the forge boundary while implementing
+it, but do not make worktree correctness depend on forge availability.
+
+## Goals
+
+- Allow independent tasks to run in parallel without cross-task file or test
+  interference.
+- Make respawn, reassignment, and re-review reuse stable Git context.
+- Let a reviewer inspect and test the exact submitted commit, even if the
+  developer branch advances afterward.
+- Preserve uncommitted work and avoid destructive Git operations by default.
+- Keep GitHub and GitLab details outside the workflow contract.
+- Test Git and forge behavior deterministically without network access or paid
+  model/API calls.
+
+## Non-goals
+
+- Automatic merges, force-pushes, implicit remote publication, or writes to
+  protected branches.
+- Public webhook ingress or a general-purpose CI system.
+- A distributed workflow engine.
+- A large abstraction covering every GitHub and GitLab feature.
+- Implementing `glab` in the first forge increment.
+- Deleting worktrees merely because an agent stopped, a lease expired, or a
+  task became blocked.
+- Automated real-vibe testing; manual vibe validation remains outside these
+  design increments as ratified in ADR-0001.
+
+## Workspace contract
+
+### 1. Git identity belongs to the task, not to an agent process
+
+- A task has at most one active development branch and development worktree.
+- The branch and worktree survive agent stop, respawn, reassignment, lease
+  expiry, and review. Agent identity must not be required to recover them.
+- ADR-0001 ownership and capacity rules still apply: one current assignee per
+  task and one active task per agent.
+- A suggested branch format is `orch/task-<id>-<slug>`. The full base commit is
+  recorded when the branch is created; a branch name alone is not enough to
+  reproduce the starting point.
+
+Per-task identity is preferable to per-agent identity because reassignment and
+respawn must continue the same task history rather than fork it accidentally.
+
+### 2. Worktree location is explicit and validated
+
+The recommended default is a configurable sibling of the primary checkout:
+
+```text
+primary: /home/leo/code/my-project
+worktrees: /home/leo/code/.orch-worktrees/my-project/task-<id>
+```
+
+A sibling root avoids nesting task checkouts inside the primary worktree,
+where they could be accidentally committed or picked up by recursive tools.
+`--worktree-root` or equivalent configuration must allow another local root.
+
+Before creation or cleanup, the implementation must canonicalize paths and
+verify that:
+
+- The development worktree is outside the primary checkout.
+- Two tasks cannot resolve to the same worktree path.
+- A review worktree cannot alias the development worktree or another review.
+- Symlinks or moved repositories cannot redirect cleanup outside the approved
+  root.
+
+### 3. Metadata is durable and additive
+
+Add task-Git metadata rather than overloading the existing agent/pane
+`workspaces` table. A proposed `task_workspaces` record contains:
+
+- `task_id` (primary key)
+- `worktree_path`
+- `branch`
+- `base_commit`
+- `head_commit`
+- `state`
+- `created_at` and `updated_at`
+
+A proposed `review_workspaces` record contains:
+
+- `review_message_id` (primary key)
+- `task_id` and `reviewer_id`
+- `worktree_path`
+- `head_commit`
+- `state`
+
+The existing `workspaces` table continues to map an agent to its herdr tab,
+pane, and current working directory. These mappings are related but distinct:
+a pane can be recreated while the task's Git worktree remains unchanged.
+
+Schema changes must be additive and preserve existing local databases.
+
+### 4. Every assignment path resolves the task worktree before launch
+
+Interactive spawn, manual assignment, claim, and supervisor/worker launch must
+all use the same workspace resolver. A task agent must not silently fall back
+to the orchestrator's shared `cwd`.
+
+- First assignment creates the branch/worktree from the recorded base.
+- Respawn reuses the existing task branch/worktree after validating it.
+- Reassignment gives the new agent the same task worktree and branch.
+- A missing or invalid worktree produces a structured recovery error. The
+  implementation must not silently reset the branch or discard unique commits.
+- Idle agents without a task may continue to use a general workspace.
+
+### 5. Implementation produces an immutable review candidate
+
+Before `implemented` can be routed to review:
+
+- All intended source and test changes must be committed on the task branch.
+- The development worktree must be clean apart from ignored build artifacts.
+- The exact `head_commit` must be recorded in the task metadata, review request,
+  and resulting event.
+
+Uncommitted or untracked intended files block review with a structured error.
+The recommendation is that `--force` cannot bypass review-commit identity;
+an exceptional recovery may repair metadata, but must not make an unreviewed
+working-directory state appear to be an immutable commit.
+
+### 6. Review uses an exact, detached worktree
+
+The recommended review model is one detached worktree per review request:
+
+```text
+development: .../task-42
+review:      .../task-42-review-message-117
+```
+
+- Create the review worktree with `--detach` at the recorded `head_commit`.
+- The reviewer can inspect and run tests without seeing later developer
+  commits or modifying the development checkout.
+- A re-review after changes uses the new head and a new review identity.
+- Review verdicts and approval record the reviewer, verdict message, and exact
+  approved commit.
+
+This is stronger than sharing the developer's directory and avoids a race where
+the reviewer tests one commit while the developer writes another.
+
+### 7. Lifecycle operations preserve recoverability
+
+- `blocked`, stop, requeue, reassignment, and lease expiry do not delete Git
+  worktrees.
+- Returning a task to `in_progress` resumes the development worktree; the old
+  review worktree remains unchanged for audit.
+- `done` records the approved head but does not automatically merge or delete
+  anything.
+- Idle agent tabs may be closed under ADR-0001 while Git state is retained.
+
+The recommended default is to **retain worktrees until explicit cleanup**.
+A future `orch worktree cleanup --task N` may remove clean development and
+review worktrees after approval or merge. Cleanup must fail safely and preserve
+the path when uncommitted files, untracked files, or unique unmerged commits
+are present. Branch deletion is a separate, explicit operation.
+
+### 8. Git safety rules
+
+- Never force-push or update a protected/base branch implicitly.
+- Never publish remotely by implication. Pushing requires an explicit, audited
+  operation and may update only the task branch, never the base branch.
+- Never automatically merge a task branch.
+- Never remove a dirty worktree or one containing unique unmerged commits
+  without explicit, audited confirmation.
+- Record actor, origin, reason, base/head commits, and cleanup outcome for
+  exceptional Git operations.
+- Forge approval or merge status must not bypass ADR-0001 review requirements.
+
+## Forge port
+
+### 1. Boundary and canonical models
+
+Add a small synchronous forge module matching the current Rust architecture.
+The workflow depends on canonical models, not on `gh` or `glab` output:
+
+- `ForgeKind`: `GitHub` or `GitLab`.
+- `ForgeIssueRef` and `ForgePullRequestRef`: provider, repository/project, and
+  provider-specific number or IID.
+- `ForgeIssue`: canonical identity, title, state, URL, and raw adapter metadata.
+- `ForgePullRequest`: canonical identity, source/target branches, head SHA,
+  state, URL, merge status, and CI status.
+- `ForgeReview`: author, verdict/comment, submitted commit, and creation time.
+- `ForgeCapabilities`: issues, pull requests, review comments, CI status, and
+  merge support.
+
+Provider-specific values remain in adapter metadata. GitHub issue numbers,
+GitLab IIDs, PRs versus MRs, and different CI/approval states must not leak into
+workflow transitions.
+
+### 2. Narrow initial capability set
+
+The recommended first forge increment supports:
+
+- Reading an issue and linking it to a task.
+- Creating and reading a PR/MR from recorded task branch/base/head metadata.
+- Adding review comments.
+- Reading CI and merge status.
+
+A local commit does not imply remote publication. An explicit operation such as
+`orch forge publish --task N` must push only the task branch to the configured
+remote before PR/MR creation. Issue and status reads require no push, and the
+publish operation records actor, origin, remote, branch, and head SHA.
+
+Merge remains an explicit capability and is not automated in the first
+increment. Unsupported operations return a structured `unsupported_capability`
+error rather than silently doing nothing.
+
+### 3. Adapters and command execution
+
+- `GitHubForge` translates canonical operations to `gh` commands and JSON.
+- `GitLabForge` can later translate the same operations to `glab`.
+- A `ForgeCommandRunner` boundary injects command execution. Production uses a
+  process runner; tests use a fake runner with deterministic stdout, stderr,
+  and exit codes.
+- Provider configuration explicitly selects the adapter, repository/project,
+  default base branch, and remote/fork mapping used for task-branch publication.
+  The workflow does not infer the provider from a URL or issue column name.
+- Authentication remains with the installed CLI. Tokens, cookies, signed URLs,
+  and credential output must not be stored in SQLite, events, or logs.
+
+### 4. Errors, idempotency, and authority
+
+Forge errors include a stable code, provider, operation, and canonical reference.
+Command output is parsed by the adapter and credentials are redacted before
+errors reach events or users.
+
+External creation operations use idempotency keys derived from stable task and
+operation identities. Retrying a PR/MR creation returns the existing canonical
+reference when possible instead of creating duplicates.
+
+The local workflow contract remains authoritative for assignment, status, and
+review approval. Forge state is mirrored with actor/origin metadata; a CI or
+merge webhook must not directly mark a task `done` without the required local
+verdict and contract checks.
+
+### 5. Issue-reference migration
+
+The existing `tasks.gitlab_issue` column is provider-specific. Preserve it for
+compatibility and add a canonical `task_forge_refs` mapping containing task ID,
+provider, external identity, and URL. Existing values can be interpreted as
+GitLab references during migration; new GitHub references use the same canonical
+mapping. A destructive column rename is not required for the first increment.
+
+## Rollout
+
+1. Add characterization tests showing the current shared-`cwd` behavior and
+   define the Git/forge fakes.
+2. Add additive task-Git metadata and the shared workspace resolver.
+3. Route every assignment and worker launch through per-task development
+   worktrees, including respawn and reassignment recovery.
+4. Require clean committed review candidates and add detached review worktrees.
+5. Update role prompts and CLI documentation for task worktrees, commit-before-
+   review, detached review directories, and explicit publication.
+6. Add explicit, safety-checked cleanup and lifecycle recovery tests.
+7. Prove parallel behavior in real temporary Git repositories: independent
+   files, the same file on different branches, re-review after new commits,
+   and cleanup refusal for dirty worktrees.
+8. Implement the canonical forge models, command-runner fake, explicit task-
+   branch publication, and `gh` adapter for the ratified initial capabilities.
+9. Run the same forge contract suite against a future `glab` adapter. Live
+   GitHub/GitLab validation remains manual and uses the user's own credentials.
+
+Each step should be independently reviewable; this is not a combined rewrite of
+workspace and forge code.
+
+## Open decisions for ratification
+
+### D1: Worktree root
+
+**Recommendation:** use a configurable sibling root such as
+`../.orch-worktrees/<repo>/task-<id>`. The alternative is an ignored
+`.orch/worktrees` directory inside the primary checkout, which is simpler to
+find but easier to accidentally include in recursive operations.
+
+### D2: Review isolation
+
+**Recommendation:** one detached worktree per review request at the recorded
+head. The simpler alternative is sharing the development worktree, which
+requires additional locking and still allows the reviewed files to change.
+
+### D3: Cleanup policy
+
+**Recommendation:** retain worktrees by default and require explicit,
+safety-checked cleanup after approval or merge. The alternative is automatic
+cleanup on `done`, which risks deleting unmerged or uncommitted work.
+
+### D4: Base-branch selection
+
+**Recommendation:** record the repository default branch's full head SHA at
+assignment, with an explicit task-level override. Reusing a moving branch name
+without recording its SHA would make reviews irreproducible.
+
+### D5: Review-candidate cleanliness
+
+**Recommendation:** require committed, clean review candidates and do not allow
+`--force` to bypass commit identity. If uncommitted reviews must be supported,
+they need a separately named snapshot mechanism rather than being treated as a
+commit review.
+
+### D6: Initial forge scope
+
+**Recommendation:** issue read/link, PR/MR create/read, review comments, and
+CI/merge-status read. Defer merge automation and approval synchronization until
+the adapter contract and manual live validation are proven.
+
+### D7: Remote and fork strategy
+
+**Recommendation:** publish task branches to `origin` only through an explicit
+operation, with fork/remote mapping configurable for repositories that require
+it. Do not push automatically on `implemented`, and never publish to the base
+branch. Defer automatic fork creation.
+
+## Success criteria
+
+- Two developers editing the same filename in different tasks cannot see or
+  overwrite each other's uncommitted changes.
+- Parallel test runs use separate build artifacts and cannot contaminate one
+  another through a shared target directory.
+- Respawn and reassignment reuse the same task branch/worktree without creating
+  a duplicate.
+- A reviewer tests the recorded head even after the development branch advances.
+- Dirty or unique-commit worktrees are never removed implicitly.
+- Existing databases migrate additively and existing agent/pane mappings remain
+  valid.
+- The same forge contract tests pass against fake `gh` and future fake `glab`
+  runners without network access or stored credentials.
+- Remote publication occurs only through an explicit task-branch operation;
+  base/protected branches are never updated implicitly.
+- No forge operation can bypass local review, capacity, or transition rules.
+
+## Alternatives considered
+
+- **Shared checkout plus better prompts:** rejected. Prompts cannot prevent
+  cross-task writes or produce an immutable review diff.
+- **One worktree per agent:** rejected as the primary identity. It makes task
+  reassignment and respawn history harder to recover; agent/pane mapping stays
+  separate from task-Git identity.
+- **A full clone per task:** rejected for the first increment. It duplicates
+  repository data and remotes; worktrees share the local Git object database.
+- **Direct `gh`/`glab` conditionals in workflow code:** rejected. Provider
+  details would leak into transitions, reviews, and notifications.
+- **A lowest-common-denominator forge abstraction:** rejected. Capabilities and
+  structured unsupported errors are safer than pretending all providers behave
+  identically.
+- **Automatic merge or cleanup on `done`:** rejected by default because it can
+  destroy unreviewed or unmerged work and bypass human control.
+
+## References
+
+- [ADR-0001: A deterministic workflow contract](0001-workflow-contract.md).
+- PR #8 and merge commit `e564d9c`: workflow contract and notification
+  coalescing.
+- `src/agents.rs`: current shared-`cwd` spawn behavior and agent/pane mapping.
+- `src/core.rs` and `src/worker.rs`: assignment, claim, and worker launch paths.
+- `assets/schema.sql`: current task, artifact, and workspace persistence.

@@ -186,6 +186,13 @@ Existing databases can be used directly; `orch init` automatically migrates the
 legacy task-status constraint while preserving rows and autoincrement values.
 No Python installation is needed after switching to the Rust binary.
 
+## Architecture decisions
+
+- [ADR-0001: A deterministic workflow contract](docs/adr/0001-workflow-contract.md)
+  (proposed) defines the next milestone: enforceable assignment, transition,
+  review, and notification rules, verified with real herdr/vibe integration
+  tests before GitLab automation.
+
 ## Development
 
 ```bash

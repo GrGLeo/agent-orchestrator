@@ -3,8 +3,9 @@ description = "Implements assigned tasks and reports results via the orch CLI"
 safety = "neutral"
 system_prompt_id = "developer"
 
-# File creation and modification are allowed without a prompt. Other tools
-# (bash, git, network, etc.) keep their normal approval behavior.
+# File-write approval is selected with --approval-policy accept-edits on
+# vibe 3.2+. Other tools (bash, git, network, etc.) keep their normal
+# approval behavior.
 [tools.write_file]
 permission = "always"
 

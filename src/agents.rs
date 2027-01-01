@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::core::{
     active_task_ids_for_agent, assign_task_in_tx, create_task, ensure_agent_capacity,
     mark_task_seen, request_review_with_delivery, requeue_task_in_tx, set_task_status_in_tx,
-    AssignRequest, AssignmentDelivery, ReviewDelivery, ReviewResult,
+    AssignRequest, AssignmentDelivery, ReviewDelivery, ReviewResult, TaskDraft,
 };
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
@@ -590,14 +590,17 @@ pub fn spawn_agent(
                 .collect::<String>();
             task_id = Some(create_task(
                 &conn,
-                if title.is_empty() {
-                    "Untitled task"
-                } else {
-                    &title
+                TaskDraft {
+                    title: if title.is_empty() {
+                        "Untitled task"
+                    } else {
+                        &title
+                    },
+                    spec: prompt,
+                    gitlab_issue: None,
+                    base_commit_override: None,
+                    dependencies: &[],
                 },
-                prompt,
-                None,
-                None,
                 "orchestrator",
                 origin,
             )?);

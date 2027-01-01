@@ -11,6 +11,8 @@ pub struct Task {
     pub assignee: Option<String>,
     pub lease_expires: Option<String>,
     pub base_commit_override: Option<String>,
+    pub merged_commit: Option<String>,
+    pub merged_at: Option<String>,
     pub created_at: String,
 }
 
@@ -25,6 +27,8 @@ impl Task {
             assignee: row.get("assignee")?,
             lease_expires: row.get("lease_expires")?,
             base_commit_override: row.get("base_commit_override")?,
+            merged_commit: row.get("merged_commit")?,
+            merged_at: row.get("merged_at")?,
             created_at: row.get("created_at")?,
         })
     }

@@ -221,27 +221,34 @@ fn validate_existing(
     })
 }
 
-fn base_commit(primary: &Path, task: &Task, actor: &str) -> Result<String> {
-    let reference = if let Some(override_commit) = task.base_commit_override.as_deref() {
-        override_commit.to_string()
+fn default_reference(primary: &Path) -> Result<String> {
+    let origin = git_output(
+        primary,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )?;
+    if origin.status.success() {
+        Ok(String::from_utf8_lossy(&origin.stdout).trim().to_string())
     } else {
-        let origin = git_output(
-            primary,
-            &[
-                "symbolic-ref",
-                "--quiet",
-                "--short",
-                "refs/remotes/origin/HEAD",
-            ],
-        )?;
-        if origin.status.success() {
-            String::from_utf8_lossy(&origin.stdout).trim().to_string()
-        } else {
-            "HEAD".into()
-        }
-    };
+        Ok("HEAD".into())
+    }
+}
+
+pub fn resolve_commit(primary: &Path, reference: &str) -> Result<String> {
     let commit = format!("{reference}^{{commit}}");
-    git_stdout(primary, &["rev-parse", "--verify", &commit]).map_err(|cause| {
+    git_stdout(primary, &["rev-parse", "--verify", &commit])
+}
+
+fn base_commit(primary: &Path, task: &Task, actor: &str) -> Result<String> {
+    let reference = match task.base_commit_override.as_deref() {
+        Some(override_commit) => override_commit.to_string(),
+        None => default_reference(primary)?,
+    };
+    resolve_commit(primary, &reference).map_err(|cause| {
         error(
             "invalid_base_commit",
             format!("could not resolve task base '{reference}': {cause:#}"),
@@ -249,6 +256,23 @@ fn base_commit(primary: &Path, task: &Task, actor: &str) -> Result<String> {
             Some(task.id),
         )
     })
+}
+
+fn commit_is_ancestor(primary: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let output = git_output(
+        primary,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    bail!(
+        "git merge-base failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    )
 }
 
 fn branch_slug(title: &str) -> String {
@@ -274,6 +298,84 @@ fn branch_slug(title: &str) -> String {
     } else {
         slug.into()
     }
+}
+
+fn approved_head(conn: &Connection, task_id: i64) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT head_commit FROM review_candidates \
+             WHERE task_id = ? AND state = 'approved' \
+             ORDER BY review_message_id DESC LIMIT 1",
+            [task_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?)
+}
+
+fn ensure_dependencies_merged(
+    conn: &Connection,
+    primary: &Path,
+    task: &Task,
+    base: &str,
+    actor: &str,
+) -> Result<()> {
+    let mut statement = conn.prepare(
+        "SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_task_id",
+    )?;
+    let dependencies = statement
+        .query_map([task.id], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+
+    'dependencies: for dependency_id in dependencies {
+        let dependency = task_by_id(conn, dependency_id)?.ok_or_else(|| {
+            error(
+                "dependency_not_found",
+                format!("dependency task {dependency_id} not found"),
+                actor,
+                Some(task.id),
+            )
+        })?;
+        let approved = approved_head(conn, dependency_id)?;
+        for witness in [dependency.merged_commit.as_deref(), approved.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if commit_is_ancestor(primary, witness, base)? {
+                continue 'dependencies;
+            }
+        }
+        let not_in_base = |witness: &str| {
+            error(
+                "dependency_not_in_base",
+                format!(
+                    "task {dependency_id} integration {witness} is not contained in task {} base {base}; select a newer base with 'orch task set-base --id {} --commit <sha>'",
+                    task.id, task.id
+                ),
+                actor,
+                Some(task.id),
+            )
+        };
+        if let Some(merged_commit) = dependency.merged_commit.as_deref() {
+            return Err(not_in_base(merged_commit));
+        }
+        if let Some(approved) = approved.as_deref() {
+            let default_head = resolve_commit(primary, &default_reference(primary)?)?;
+            if commit_is_ancestor(primary, approved, &default_head)? {
+                return Err(not_in_base(approved));
+            }
+        }
+        return Err(error(
+            "dependency_not_merged",
+            format!(
+                "task {dependency_id} must be merged into task {} base {base} before worktree creation; merge it and run 'orch task mark-merged --id {dependency_id} --commit <merge-sha>' for squash merges",
+                task.id
+            ),
+            actor,
+            Some(task.id),
+        ));
+    }
+    Ok(())
 }
 
 pub fn ensure_task_workspace(
@@ -317,6 +419,7 @@ pub fn ensure_task_workspace(
         ));
     }
     let base = base_commit(&primary, task, actor)?;
+    ensure_dependencies_merged(conn, &primary, task, &base, actor)?;
     let branch = format!("orch/task-{}-{}", task.id, branch_slug(&task.title));
     fs::create_dir_all(&root)?;
     let path_text = path.to_string_lossy().into_owned();
@@ -368,6 +471,113 @@ pub fn ensure_task_workspace(
         .to_string(),
     )?;
     Ok(workspace)
+}
+
+pub fn mark_task_merged(
+    conn: &Connection,
+    task_id: i64,
+    actor: &str,
+    origin: &str,
+    reference: Option<&str>,
+) -> Result<bool> {
+    let actor_role = agent_by_id(conn, actor)?
+        .ok_or_else(|| {
+            error(
+                "unknown_actor",
+                format!("unknown actor '{actor}'"),
+                actor,
+                Some(task_id),
+            )
+        })?
+        .role;
+    if actor_role != "orchestrator" {
+        return Err(error(
+            "role_forbidden",
+            "only the orchestrator may record a task merge",
+            actor,
+            Some(task_id),
+        ));
+    }
+    let task = task_by_id(conn, task_id)?.ok_or_else(|| {
+        error(
+            "task_not_found",
+            format!("task {task_id} not found"),
+            actor,
+            Some(task_id),
+        )
+    })?;
+    if task.status != "done" {
+        return Err(error(
+            "merge_not_ready",
+            format!(
+                "task {task_id} is '{}'; only approved done tasks can be marked merged",
+                task.status
+            ),
+            actor,
+            Some(task_id),
+        ));
+    }
+    let primary = primary_checkout(conn, actor)?;
+    let default_reference = default_reference(&primary)?;
+    let default_head = resolve_commit(&primary, &default_reference)?;
+    let integrated_commit = match reference {
+        Some(reference) => resolve_commit(&primary, reference).map_err(|cause| {
+            error(
+                "invalid_merge_commit",
+                format!("could not resolve merge commit '{reference}': {cause:#}"),
+                actor,
+                Some(task_id),
+            )
+        })?,
+        None => approved_head(conn, task_id)?.ok_or_else(|| {
+            error(
+                "merge_commit_required",
+                "no approved head found; pass --commit with the merge commit",
+                actor,
+                Some(task_id),
+            )
+        })?,
+    };
+    if !commit_is_ancestor(&primary, &integrated_commit, &default_head)? {
+        return Err(error(
+            "merge_not_in_default_branch",
+            format!(
+                "commit {integrated_commit} is not contained in default branch head {default_head}; merge it before recording the task merge"
+            ),
+            actor,
+            Some(task_id),
+        ));
+    }
+    if let Some(existing) = task.merged_commit.as_deref() {
+        if existing == integrated_commit {
+            return Ok(false);
+        }
+        return Err(error(
+            "already_merged",
+            format!("task {task_id} is already recorded at merge {existing}"),
+            actor,
+            Some(task_id),
+        ));
+    }
+    let merged_at = now();
+    conn.execute(
+        "UPDATE tasks SET merged_commit = ?, merged_at = ? WHERE id = ?",
+        (&integrated_commit, &merged_at, task_id),
+    )?;
+    log_event(
+        conn,
+        actor,
+        "task.mark_merged",
+        Some(task_id),
+        &json!({
+            "origin": origin,
+            "merged_commit": integrated_commit,
+            "default_head": default_head,
+            "merged_at": merged_at,
+        })
+        .to_string(),
+    )?;
+    Ok(true)
 }
 
 pub fn require_task_workspace(

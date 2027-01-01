@@ -214,6 +214,39 @@ unmerged commits are present. Branch deletion is a separate, explicit operation.
   exceptional Git operations.
 - Forge approval or merge status must not bypass ADR-0001 review requirements.
 
+### 9. Dependency integration is a base-commit barrier
+
+Tasks may declare finish-to-start dependencies before their first assignment.
+This is a dependency-based barrier, not a global requirement that every older
+task merge before any new worktree: independent tasks remain parallel.
+
+Before creating a dependent task's worktree, the shared workspace resolver
+resolves that task's selected base and verifies every declared dependency
+against the same base:
+
+- `done` records review approval, not integration. It never satisfies the
+  barrier by itself.
+- A fast-forward or regular merge satisfies the barrier when the exact approved
+  review-candidate HEAD is an ancestor of the selected base.
+- A squash merge has no approved-HEAD ancestry relationship. The user or
+  orchestrator must record its explicit merge commit with
+  `orch task mark-merged --id N --commit <sha>`; the command verifies that the
+  commit is contained in the repository default head. The recorded merge commit
+  must then be an ancestor of the dependent task's selected base.
+- An explicit base that lacks the integration is rejected with
+  `dependency_not_in_base`. Its base may be changed before first assignment;
+  after creation, both base and dependencies are immutable and the existing
+  worktree is reused without rebasing.
+- Missing tasks, self-dependencies, and direct or transitive cycles are
+  rejected. Dependency and merge metadata is additive and migrates existing
+  databases.
+
+The barrier runs only during new-worktree creation in the shared resolver, so
+interactive spawn, manual assignment, claim, MCP-originated assignment, and
+workers all enforce the same rule. It never merges a dependency, updates a
+base/protected branch, or rebases an existing worktree. The user retains merge
+control under R7.
+
 ## Forge port
 
 ### 1. Boundary and canonical models
@@ -349,6 +382,10 @@ workspace and forge code.
 - **R7:** the user controls push, fork/remote selection, PR/MR creation, and
   merge. The first increment automates none of them and never publishes to the
   base branch.
+- **R8:** only declared dependencies block worktree creation, and only until
+  their approved or explicitly recorded merge commit is contained in the new
+  task's selected base. Independent tasks remain parallel; existing worktrees
+  are never automatically rebased.
 
 ## Success criteria
 
@@ -364,6 +401,9 @@ workspace and forge code.
   targeted to a path and exact head and used only for additional context.
 - Existing databases migrate additively and existing agent/pane mappings remain
   valid.
+- Independent tasks create worktrees in parallel, while a dependent task waits
+  for its dependency's integration in the exact selected base. Squash merges
+  require an explicit verified merge record.
 - The same forge contract tests pass against fake `gh` and future fake `glab`
   runners without network access or stored credentials.
 - Worktrees are removed only after an explicit user cleanup request, and dirty
@@ -391,6 +431,9 @@ workspace and forge code.
   identically.
 - **Automatic merge or cleanup on `done`:** rejected because it can destroy
   unreviewed or unmerged work and bypass human control.
+- **A global all-previous-tasks-merged barrier:** rejected under R8 because it
+  serializes independent development. Only declared dependencies block, and
+  only against the new task's selected base.
 - **Automated push and PR/MR creation in the first increment:** rejected under
   R7. The user controls publication and forge writes; the initial adapter only
   reads and links existing references.

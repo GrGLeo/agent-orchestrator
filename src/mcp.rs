@@ -9,7 +9,7 @@ use crate::agents::{self, default_agents_dir, default_prompts_dir, InteractiveOp
 use crate::bus::send_wake;
 use crate::core::{
     ack_message, create_task, list_messages, list_tasks, request_review, send_message,
-    set_task_status,
+    set_task_status, TaskDraft,
 };
 use crate::db::{absolute_path, connect, init_db};
 use crate::workflow::{self, ContractError};
@@ -55,6 +55,7 @@ pub fn tool_list() -> Value {
             "inputSchema": object_schema(json!({
                 "title": string(), "spec": string(), "gitlab_issue": string(),
                 "base_commit": string(),
+                "depends_on": json!({"type": "array", "items": {"type": "integer"}}),
             }), &["title"]),
         }),
         json!({
@@ -134,6 +135,23 @@ fn optional_id(args: &Map<String, Value>, key: &str) -> Option<i64> {
     args.get(key).and_then(Value::as_i64)
 }
 
+fn id_list_arg(args: &Map<String, Value>, key: &str) -> Result<Vec<i64>> {
+    let Some(value) = args.get(key) else {
+        return Ok(Vec::new());
+    };
+    let values = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("argument '{key}' must be an array of integers"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("argument '{key}' must be an array of integers"))
+        })
+        .collect()
+}
+
 pub fn call_tool(
     db_path: &Path,
     worktree_root: Option<&Path>,
@@ -196,12 +214,16 @@ pub fn call_tool(
     let conn = connect(db_path)?;
     let result = match name {
         "create_task" => {
+            let dependencies = id_list_arg(args, "depends_on")?;
             let task_id = create_task(
                 &conn,
-                string_arg(args, "title")?,
-                optional_string(args, "spec").unwrap_or(""),
-                optional_string(args, "gitlab_issue"),
-                optional_string(args, "base_commit"),
+                TaskDraft {
+                    title: string_arg(args, "title")?,
+                    spec: optional_string(args, "spec").unwrap_or(""),
+                    gitlab_issue: optional_string(args, "gitlab_issue"),
+                    base_commit_override: optional_string(args, "base_commit"),
+                    dependencies: &dependencies,
+                },
                 "orchestrator",
                 workflow::origin::MCP,
             )?;

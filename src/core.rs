@@ -168,12 +168,221 @@ pub(crate) fn insert_message_in_tx(conn: &Connection, message: &NewMessage<'_>) 
     Ok(message_id)
 }
 
+fn add_dependency_in_tx(
+    conn: &Connection,
+    task_id: i64,
+    depends_on_task_id: i64,
+    actor: &str,
+    origin: &str,
+) -> Result<bool> {
+    if task_id == depends_on_task_id {
+        return Err(contract_error(
+            "dependency_cycle",
+            "a task cannot depend on itself",
+            actor,
+            Some(task_id),
+            None,
+            Some("dependency"),
+        ));
+    }
+    task_by_id(conn, task_id)?.ok_or_else(|| {
+        contract_error(
+            "task_not_found",
+            format!("task {task_id} not found"),
+            actor,
+            Some(task_id),
+            None,
+            Some("dependency"),
+        )
+    })?;
+    task_by_id(conn, depends_on_task_id)?.ok_or_else(|| {
+        contract_error(
+            "dependency_not_found",
+            format!("dependency task {depends_on_task_id} not found"),
+            actor,
+            Some(task_id),
+            None,
+            Some("dependency"),
+        )
+    })?;
+    let existing = conn
+        .query_row(
+            "SELECT 1 FROM task_dependencies WHERE task_id = ? AND depends_on_task_id = ?",
+            (task_id, depends_on_task_id),
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if existing.is_some() {
+        return Ok(false);
+    }
+    let workspace = conn
+        .query_row(
+            "SELECT 1 FROM task_workspaces WHERE task_id = ?",
+            [task_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if workspace.is_some() {
+        return Err(contract_error(
+            "dependency_worktree_exists",
+            "dependencies cannot change after worktree creation; create a follow-up task instead",
+            actor,
+            Some(task_id),
+            None,
+            Some("dependency"),
+        ));
+    }
+    let cycle = conn
+        .query_row(
+            "WITH RECURSIVE reachable(id) AS ( \
+                 SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ? \
+                 UNION \
+                 SELECT td.depends_on_task_id FROM task_dependencies td \
+                 JOIN reachable r ON td.task_id = r.id \
+             ) \
+             SELECT 1 FROM reachable WHERE id = ? LIMIT 1",
+            (depends_on_task_id, task_id),
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    if cycle.is_some() {
+        return Err(contract_error(
+            "dependency_cycle",
+            format!("task {task_id} already depends transitively on task {depends_on_task_id}"),
+            actor,
+            Some(task_id),
+            None,
+            Some("dependency"),
+        ));
+    }
+    conn.execute(
+        "INSERT INTO task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)",
+        (task_id, depends_on_task_id),
+    )?;
+    log_event(
+        conn,
+        actor,
+        "task.dependency_added",
+        Some(task_id),
+        &json!({"depends_on_task_id": depends_on_task_id, "origin": origin}).to_string(),
+    )?;
+    Ok(true)
+}
+
+pub fn add_task_dependency(
+    conn: &Connection,
+    task_id: i64,
+    depends_on_task_id: i64,
+    actor: &str,
+    origin: &str,
+) -> Result<bool> {
+    transaction_immediate(conn, || {
+        if actor_role(conn, actor)? != "orchestrator" {
+            return Err(contract_error(
+                "role_forbidden",
+                "only the orchestrator may change task dependencies",
+                actor,
+                Some(task_id),
+                None,
+                Some("dependency"),
+            ));
+        }
+        add_dependency_in_tx(conn, task_id, depends_on_task_id, actor, origin)
+    })
+}
+
+pub fn task_dependency_ids(conn: &Connection, task_id: i64) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT depends_on_task_id FROM task_dependencies WHERE task_id = ? ORDER BY depends_on_task_id",
+    )?;
+    let dependencies = statement
+        .query_map([task_id], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(dependencies)
+}
+
+pub fn set_task_base(
+    conn: &Connection,
+    task_id: i64,
+    reference: &str,
+    actor: &str,
+    origin: &str,
+) -> Result<String> {
+    transaction_immediate(conn, || {
+        if actor_role(conn, actor)? != "orchestrator" {
+            return Err(contract_error(
+                "role_forbidden",
+                "only the orchestrator may change a task base",
+                actor,
+                Some(task_id),
+                None,
+                Some("base"),
+            ));
+        }
+        task_by_id(conn, task_id)?.ok_or_else(|| {
+            contract_error(
+                "task_not_found",
+                format!("task {task_id} not found"),
+                actor,
+                Some(task_id),
+                None,
+                Some("base"),
+            )
+        })?;
+        let workspace = conn
+            .query_row(
+                "SELECT 1 FROM task_workspaces WHERE task_id = ?",
+                [task_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if workspace.is_some() {
+            return Err(contract_error(
+                "base_change_after_workspace",
+                "the base cannot change after worktree creation; create a follow-up task instead",
+                actor,
+                Some(task_id),
+                None,
+                Some("base"),
+            ));
+        }
+        let primary = workspace::primary_checkout(conn, actor)?;
+        let resolved = workspace::resolve_commit(&primary, reference).map_err(|cause| {
+            contract_error(
+                "invalid_base_commit",
+                format!("could not resolve task base '{reference}': {cause:#}"),
+                actor,
+                Some(task_id),
+                None,
+                Some("base"),
+            )
+        })?;
+        conn.execute(
+            "UPDATE tasks SET base_commit_override = ? WHERE id = ?",
+            (&resolved, task_id),
+        )?;
+        log_event(
+            conn,
+            actor,
+            "task.base_changed",
+            Some(task_id),
+            &json!({"base_commit": resolved, "origin": origin}).to_string(),
+        )?;
+        Ok(resolved)
+    })
+}
+
+pub struct TaskDraft<'a> {
+    pub title: &'a str,
+    pub spec: &'a str,
+    pub gitlab_issue: Option<&'a str>,
+    pub base_commit_override: Option<&'a str>,
+    pub dependencies: &'a [i64],
+}
+
 pub fn create_task(
     conn: &Connection,
-    title: &str,
-    spec: &str,
-    gitlab_issue: Option<&str>,
-    base_commit_override: Option<&str>,
+    draft: TaskDraft<'_>,
     actor: &str,
     origin: &str,
 ) -> Result<i64> {
@@ -192,11 +401,19 @@ pub fn create_task(
         conn.execute(
             "INSERT INTO tasks (gitlab_issue, title, spec, base_commit_override) \
              VALUES (?, ?, ?, ?)",
-            (gitlab_issue, title, spec, base_commit_override),
+            (
+                draft.gitlab_issue,
+                draft.title,
+                draft.spec,
+                draft.base_commit_override,
+            ),
         )?;
         let task_id = conn.last_insert_rowid();
         annotate_last_outbox(conn, actor, origin, None)?;
-        log_event(conn, actor, "task.created", Some(task_id), title)?;
+        log_event(conn, actor, "task.created", Some(task_id), draft.title)?;
+        for dependency in draft.dependencies {
+            add_dependency_in_tx(conn, task_id, *dependency, actor, origin)?;
+        }
         Ok(task_id)
     })
 }

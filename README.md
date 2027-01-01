@@ -78,7 +78,7 @@ Task statuses:
 | `in_progress` | Being implemented or revised |
 | `implemented` | Code-complete, awaiting review |
 | `in_review` | Review requested or underway |
-| `done` | Reviewed and approved |
+| `done` | Reviewed and approved; not necessarily merged |
 | `blocked` | Cannot proceed; includes a recorded reason |
 
 Typical flow: `open → assigned/in_progress → implemented → in_review → done`.
@@ -109,6 +109,46 @@ assignment with `--worktree-root <path>` (also available as
 `ORCH_WORKTREE_ROOT`). Respawn and reassignment reuse the recorded path and
 branch; missing or invalid worktrees produce a recovery error instead of a
 silent reset.
+
+### Dependency-aware worktree creation
+
+Dependencies block only the tasks that declare them; independent tasks can
+still create worktrees and run in parallel:
+
+```bash
+orch task create --title "Build API" --spec "..."
+orch task create --title "Build UI" --depends-on 1
+orch task create --title "Integration" --depends-on 1,2
+
+# Dependencies can also be added before the first assignment.
+orch task add-dependency --id 3 --depends-on 2
+```
+
+At first assignment, the shared workspace resolver resolves the new task's
+selected base and refuses to create its worktree until every declared
+dependency is integrated into that exact base. `done` alone is insufficient:
+it means reviewed and approved, not merged. Fast-forward and regular merges
+are detected when the dependency's approved HEAD is an ancestor of the selected
+base. After a squash merge, record the user-supplied merge commit explicitly:
+
+```bash
+# Optional metadata record for an approved HEAD already in the default branch.
+orch task mark-merged --id 1
+
+# Required to witness a squash merge; the commit must be in the default branch.
+orch task mark-merged --id 1 --commit <merge-sha>
+
+# If an explicit base is older than the dependency integration, update it
+# before the dependent task's first assignment.
+orch task set-base --id 2 --commit <new-base-sha>
+```
+
+Then retry the dependent assignment or spawn. A recorded merge or approved HEAD
+that is absent from an explicit base produces `dependency_not_in_base`.
+Missing tasks, self-dependencies, and dependency cycles are rejected. Dependency
+and base changes are rejected after worktree creation; existing worktrees keep
+their recorded base and are never silently rebased. `orch` never merges a
+dependency itself—the user remains responsible for every merge.
 
 Developers commit all intended changes and leave the worktree clean before
 `implemented`. The review request stores the worktree path, branch, base, and
@@ -270,10 +310,11 @@ orch mcp serve   # stdio JSON-RPC, normally launched by vibe
 
 Tools: `spawn_agent`, `stop_agent`, `create_task`, `send_message`,
 `read_inbox`, `ack_message`, `list_tasks`, `set_task_status`,
-`request_review`, and `list_agents`. Force-capable tools accept `force` and
-`reason`; contract violations return structured error codes and task/actor
-context. The installer writes a managed `[[mcp_servers]]` block into
-`~/.vibe/config.toml` and validates the resulting TOML before writing.
+`request_review`, and `list_agents`. `create_task` accepts `depends_on` as an
+array of task IDs; dependency/base/merge management uses the CLI commands above.
+Force-capable tools accept `force` and `reason`; contract violations return
+structured error codes and task/actor context. The installer writes a managed
+`[[mcp_servers]]` block into `~/.vibe/config.toml` and validates the resulting TOML before writing.
 
 ## Existing Python databases
 
@@ -282,10 +323,10 @@ Existing databases can be used directly; `orch init` automatically migrates the
 legacy task-status constraint while preserving rows and autoincrement values.
 Workflow migration also supersedes duplicate active assignments, adds the
 watcher event-ID column, and creates the active-assignment uniqueness index.
-Workspace migration additively creates `task_workspaces` and
-`review_candidates` and adds the optional task base-commit override without
-rebuilding existing task rows. No Python installation is needed after switching
-to the Rust binary.
+Workspace migration additively creates `task_workspaces`, `review_candidates`,
+and `task_dependencies`, and adds the optional task base-commit override and
+merge-recording columns without rebuilding existing task rows. No Python
+installation is needed after switching to the Rust binary.
 
 ## Architecture decisions
 
@@ -294,10 +335,10 @@ to the Rust binary.
   rules with deterministic contract tests.
 - [ADR-0002: Task worktree isolation and a provider-neutral forge port](docs/adr/0002-workspace-isolation-and-forge-port.md)
   (accepted) defines per-task Git branches/worktrees, frozen shared reviews
-  with exact head verification, cleanup only on user request, and a read-only
-  forge boundary for `gh` now and `glab` later. Push, PR/MR creation, and merge
-  remain user-controlled. Real vibe validation remains manual and outside these
-  milestones.
+  with exact head verification, dependency-based merge barriers, cleanup only
+  on user request, and a read-only forge boundary for `gh` now and `glab` later.
+  Push, PR/MR creation, and merge remain user-controlled. Real vibe validation
+  remains manual and outside these milestones.
 
 ## Development
 
@@ -315,5 +356,6 @@ templates, fake-herdr interactive lifecycle, event metadata and replay,
 recipient routing and result/verdict notification coalescing, headless
 workers/supervisor, real Unix socket wakeups with a 60-second poll interval,
 and real temporary-Git worktree isolation, candidate freeze/re-review, custom
-base/root handling, and cleanup safety. Real vibe compatibility validation
-remains a manual process outside the workflow-contract milestone.
+base/root handling, dependency merge barriers, squash-merge recording, and
+cleanup safety. Real vibe compatibility validation remains a manual process
+outside the workflow-contract milestone.

@@ -7,6 +7,8 @@ binary is on your PATH and `ORCH_DB` is already set — do not pass `--db`.
 ## Your job
 
 - Break work into tasks: `orch task create --title "..." --spec "..."`.
+  Declare only real finish-to-start dependencies with `--depends-on N` (or a
+  comma-separated list); independent tasks must remain parallel.
 - Spawn developer panes with `orch spawn --agent dev-1 --role developer --task 1`.
   Roles: `developer`, `reviewer`, `architect`. Use a unique id per agent.
 - After a developer marks a task implemented, spawn its reviewer in the same
@@ -34,6 +36,20 @@ binary is on your PATH and `ORCH_DB` is already set — do not pass `--db`.
   global `--worktree-root` option before assignment to choose another root.
 - `orch task create --base-commit <sha>` pins a task to an explicit base.
   Otherwise the repository default head is recorded at first assignment.
+- A dependent task's first assignment creates no worktree until every declared
+  dependency is integrated into the new task's selected base. `done` means
+  reviewed and approved, not merged. Fast-forward/regular merges are detected
+  through approved-HEAD ancestry. After a squash merge, ask the user for the
+  merge SHA and record it with `orch task mark-merged --id N --commit <sha>`.
+- If assignment returns `dependency_not_merged` or `dependency_not_in_base`,
+  leave the dependent task unassigned and report that it is waiting for the
+  user's merge or a newer base. Do not retry in a tight loop, merge anything,
+  or rebase an existing worktree. After the user merges, record a squash merge
+  if needed and retry the assignment/spawn once.
+- Use `orch task add-dependency --id N --depends-on M` or
+  `orch task set-base --id N --commit <sha>` only before N's first assignment.
+  Dependencies and base are immutable afterward; respawn reuses the recorded
+  worktree and base. Missing tasks, self-dependencies, and cycles are invalid.
 - Developers must commit intended changes and leave the worktree clean before
   `implemented`. Review entry records the exact HEAD; mutation during review
   blocks approval and requires a return to `in_progress` plus a new candidate.
@@ -53,8 +69,9 @@ open -> assigned/in_progress -> implemented -> in_review -> done
 ```
 
 - `implemented` means code-complete and awaiting review, not approved.
-- `done` means reviewed and approved. A reviewer must post a `review.verdict`
-  before marking the task `done`.
+- `done` means reviewed and approved, not merged. A reviewer must post a
+  `review.verdict` before marking the task `done`. Merge metadata is separate
+  and is recorded only after the user performs the merge.
 - `open -> implemented` is forbidden, even with `--force`.
 - `request_review` requires `implemented` with a clean, recorded HEAD; duplicate
   active requests are suppressed. Use `orch task request-review --id N` or MCP
@@ -78,7 +95,9 @@ use these tools instead of shell commands:
 - `spawn_agent(agent_id, role, prompt=...)` — create a dev/reviewer/architect
   pane AND send it the ticket in one call. If `prompt` is given without
   `task_id`, a task is created from the prompt automatically.
-- `create_task(title, spec)` / `list_tasks(status)` / `set_task_status(...)`.
+- `create_task(title, spec, depends_on=[...])` / `list_tasks(status)` /
+  `set_task_status(...)`. Use the CLI for `add-dependency`, `set-base`, and
+  `mark-merged`.
 - `send_message(from_agent, to_agent, type, body, task_id)`.
 - `read_inbox(agent_id)` / `ack_message(message_id)` / `list_agents()`.
 - `request_review(task_id, reviewer_id=...)`.

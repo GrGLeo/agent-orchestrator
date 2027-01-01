@@ -112,6 +112,9 @@ enum TaskCommand {
     SetStatus(SetStatusArgs),
     Requeue,
     RequestReview(ReviewArgs),
+    AddDependency(DependencyArgs),
+    SetBase(BaseArgs),
+    MarkMerged(MarkMergedArgs),
 }
 
 #[derive(Subcommand)]
@@ -206,6 +209,8 @@ struct CreateTaskArgs {
     gitlab_issue: Option<String>,
     #[arg(long)]
     base_commit: Option<String>,
+    #[arg(long = "depends-on", value_delimiter = ',')]
+    depends_on: Vec<i64>,
     #[arg(long, default_value = "orchestrator")]
     actor: String,
 }
@@ -252,6 +257,36 @@ struct ReviewArgs {
     force: bool,
     #[arg(long)]
     reason: Option<String>,
+}
+
+#[derive(Args)]
+struct DependencyArgs {
+    #[arg(long)]
+    id: i64,
+    #[arg(long = "depends-on")]
+    depends_on: i64,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
+}
+
+#[derive(Args)]
+struct BaseArgs {
+    #[arg(long)]
+    id: i64,
+    #[arg(long)]
+    commit: String,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
+}
+
+#[derive(Args)]
+struct MarkMergedArgs {
+    #[arg(long)]
+    id: i64,
+    #[arg(long)]
+    commit: Option<String>,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
 }
 
 #[derive(Args)]
@@ -479,6 +514,9 @@ fn wake_source(command: &Commands) -> Option<&'static str> {
             TaskCommand::SetStatus(_) => Some("cli:task.set-status"),
             TaskCommand::Requeue => Some("cli:task.requeue"),
             TaskCommand::RequestReview(_) => Some("cli:task.request-review"),
+            TaskCommand::AddDependency(_) => Some("cli:task.add-dependency"),
+            TaskCommand::SetBase(_) => Some("cli:task.set-base"),
+            TaskCommand::MarkMerged(_) => Some("cli:task.mark-merged"),
             _ => None,
         },
         Commands::Message { command } => match command {
@@ -585,10 +623,13 @@ fn dispatch(db: &Path, worktree_root: Option<&Path>, command: &Commands) -> Resu
                 let conn = get_conn(db)?;
                 let task_id = orch_core::create_task(
                     &conn,
-                    &args.title,
-                    &spec,
-                    args.gitlab_issue.as_deref(),
-                    args.base_commit.as_deref(),
+                    orch_core::TaskDraft {
+                        title: &args.title,
+                        spec: &spec,
+                        gitlab_issue: args.gitlab_issue.as_deref(),
+                        base_commit_override: args.base_commit.as_deref(),
+                        dependencies: &args.depends_on,
+                    },
                     &args.actor,
                     workflow::origin::CLI,
                 )?;
@@ -601,13 +642,30 @@ fn dispatch(db: &Path, worktree_root: Option<&Path>, command: &Commands) -> Resu
                     println!("no tasks");
                 }
                 for task in tasks {
+                    let dependencies = orch_core::task_dependency_ids(&conn, task.id)?
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let dependency_text = if dependencies.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" deps=[{dependencies}]")
+                    };
+                    let merged_text = task
+                        .merged_commit
+                        .as_deref()
+                        .map(|commit| format!(" merged={commit}"))
+                        .unwrap_or_default();
                     println!(
-                        "[{}] {:<12} {} (assignee: {}, lease: {})",
+                        "[{}] {:<12} {} (assignee: {}, lease: {}){}{}",
                         task.id,
                         task.status,
                         task.title,
                         task.assignee.as_deref().unwrap_or("-"),
-                        task.lease_expires.as_deref().unwrap_or("-")
+                        task.lease_expires.as_deref().unwrap_or("-"),
+                        dependency_text,
+                        merged_text
                     );
                 }
             }
@@ -676,6 +734,52 @@ fn dispatch(db: &Path, worktree_root: Option<&Path>, command: &Commands) -> Resu
                         "task {} -> in_review; review requested from {} (message {})",
                         args.id, result.reviewer_id, result.message_id
                     );
+                }
+            }
+            TaskCommand::AddDependency(args) => {
+                let conn = get_conn(db)?;
+                let added = orch_core::add_task_dependency(
+                    &conn,
+                    args.id,
+                    args.depends_on,
+                    &args.actor,
+                    workflow::origin::CLI,
+                )?;
+                if added {
+                    println!("task {} now depends on task {}", args.id, args.depends_on);
+                } else {
+                    println!(
+                        "dependency already exists: task {} depends on task {}",
+                        args.id, args.depends_on
+                    );
+                }
+            }
+            TaskCommand::SetBase(args) => {
+                let conn = get_conn(db)?;
+                let resolved = orch_core::set_task_base(
+                    &conn,
+                    args.id,
+                    &args.commit,
+                    &args.actor,
+                    workflow::origin::CLI,
+                )?;
+                println!("task {} base set to {}", args.id, resolved);
+            }
+            TaskCommand::MarkMerged(args) => {
+                let conn = get_conn(db)?;
+                let recorded = transaction_immediate(&conn, || {
+                    workspace::mark_task_merged(
+                        &conn,
+                        args.id,
+                        &args.actor,
+                        workflow::origin::CLI,
+                        args.commit.as_deref(),
+                    )
+                })?;
+                if recorded {
+                    println!("task {} merge recorded", args.id);
+                } else {
+                    println!("task {} merge already recorded (no-op)", args.id);
                 }
             }
         },

@@ -17,8 +17,21 @@ CREATE TABLE IF NOT EXISTS tasks (
     assignee      TEXT REFERENCES agents(id),
     lease_expires TEXT,
     base_commit_override TEXT,
+    merged_commit TEXT,
+    merged_at     TEXT,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id           INTEGER NOT NULL REFERENCES tasks(id),
+    depends_on_task_id INTEGER NOT NULL REFERENCES tasks(id),
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (task_id, depends_on_task_id),
+    CHECK (task_id != depends_on_task_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_dependency
+ON task_dependencies (depends_on_task_id, task_id);
 
 CREATE TABLE IF NOT EXISTS messages (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,

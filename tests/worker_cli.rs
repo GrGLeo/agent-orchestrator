@@ -115,3 +115,34 @@ fn supervisor_launches_current_rust_executable() {
     assert!(log.contains("worker run --agent dev-1 --message 1"));
     assert!(!log.contains("python"));
 }
+
+#[test]
+fn worker_uses_accept_edits_on_modern_vibe() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("worker-modern.db");
+    let project = temp.path().join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    setup(&db, &project);
+    let vibe = temp.path().join("vibe");
+    let args_log = temp.path().join("vibe-args");
+    executable(
+        &vibe,
+        "#!/bin/sh\nif [ \"$1\" = \"--help\" ]; then\n  echo '--approval-policy <NAME>'\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > \"$FAKE_VIBE_ARGS\"\nprintf '%s\\n' '{\"result\":\"completed\"}'\n",
+    );
+    let mut cmd = command(&db);
+    cmd.env("FAKE_VIBE_ARGS", &args_log).args([
+        "worker",
+        "run",
+        "--agent",
+        "dev-1",
+        "--message",
+        "1",
+        "--vibe-binary",
+        vibe.to_str().unwrap(),
+        "--heartbeat-interval",
+        "0.05",
+    ]);
+    run_ok(&mut cmd);
+    let args = std::fs::read_to_string(args_log).unwrap();
+    assert!(args.contains("--approval-policy\naccept-edits\n"));
+}

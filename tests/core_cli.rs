@@ -307,3 +307,56 @@ fn mcp_install_is_idempotent_and_valid_toml() {
         .unwrap()
         .ends_with("test.db"));
 }
+
+#[cfg(unix)]
+#[test]
+fn modern_vibe_install_omits_ignored_agent_settings() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let db = temp.path().join("test.db");
+    let vibe = temp.path().join("vibe");
+    std::fs::write(&vibe, "#!/bin/sh\necho '--approval-policy <NAME>'\n").unwrap();
+    let mut permissions = std::fs::metadata(&vibe).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&vibe, permissions).unwrap();
+    let agents = temp.path().join("agents");
+    let prompts = temp.path().join("prompts");
+    run_ok(command(&db).args([
+        "agent",
+        "install-templates",
+        "--agents-dir",
+        agents.to_str().unwrap(),
+        "--prompts-dir",
+        prompts.to_str().unwrap(),
+        "--vibe-binary",
+        vibe.to_str().unwrap(),
+    ]));
+    let developer = std::fs::read_to_string(agents.join("developer.toml"))
+        .unwrap()
+        .parse::<toml::Value>()
+        .unwrap();
+    assert!(developer.get("description").is_some());
+    assert_eq!(developer["system_prompt_id"].as_str(), Some("developer"));
+    assert!(developer.get("safety").is_none());
+    assert!(developer.get("tools").is_none());
+
+    let output = run_ok(command(&db).args([
+        "agent",
+        "install-templates",
+        "--agents-dir",
+        agents.to_str().unwrap(),
+        "--prompts-dir",
+        prompts.to_str().unwrap(),
+        "--vibe-binary",
+        vibe.to_str().unwrap(),
+        "--auto-approve",
+        "--force",
+    ]));
+    assert!(output.contains("selects approval policy at launch"));
+    let developer = std::fs::read_to_string(agents.join("developer.toml"))
+        .unwrap()
+        .parse::<toml::Value>()
+        .unwrap();
+    assert!(developer.get("bypass_tool_permissions").is_none());
+}

@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
@@ -87,6 +88,17 @@ fn prompt_template(role: &str) -> Option<&'static str> {
     }
 }
 
+pub fn supports_approval_policy(vibe_binary: &str) -> bool {
+    Command::new(vibe_binary)
+        .arg("--help")
+        .output()
+        .map(|output| {
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("--approval-policy")
+        })
+        .unwrap_or(false)
+}
+
 pub fn with_auto_approve(content: &str) -> String {
     let mut lines: Vec<String> = content.lines().map(str::to_string).collect();
     if let Some(index) = lines.iter().position(|line| line.starts_with('[')) {
@@ -100,12 +112,42 @@ pub fn with_auto_approve(content: &str) -> String {
         + "\nbypass_tool_permissions = true  # added by install-templates --auto-approve\n"
 }
 
+fn render_agent_template(
+    role: &str,
+    content: &str,
+    modern_approval: bool,
+    auto_approve: bool,
+) -> String {
+    if !modern_approval {
+        return if auto_approve {
+            with_auto_approve(content)
+        } else {
+            content.to_string()
+        };
+    }
+    let mut rendered = String::new();
+    let mut in_tools = false;
+    for line in content.lines() {
+        if line.starts_with('[') {
+            in_tools = role == "developer" && line.starts_with("[tools.");
+        }
+        if line.starts_with("safety =") || in_tools {
+            continue;
+        }
+        rendered.push_str(line);
+        rendered.push('\n');
+    }
+    rendered
+}
+
 pub fn install_templates(
     agents_dir: &Path,
     prompts_dir: &Path,
     force: bool,
     auto_approve: bool,
+    vibe_binary: &str,
 ) -> Result<Vec<String>> {
+    let modern_approval = supports_approval_policy(vibe_binary);
     let mut installed = Vec::new();
     for role in ROLES {
         for (content, directory, suffix) in [
@@ -121,14 +163,19 @@ pub fn install_templates(
                 ));
                 continue;
             }
-            let content = if auto_approve && suffix == ".toml" {
-                with_auto_approve(content)
+            let content = if suffix == ".toml" {
+                render_agent_template(role, content, modern_approval, auto_approve)
             } else {
                 content.to_string()
             };
             fs::write(&destination, content)?;
             installed.push(format!("installed {}", destination.display()));
         }
+    }
+    if modern_approval && auto_approve {
+        installed.push(
+            "note: vibe 3.2+ selects approval policy at launch; use 'orch up' or 'orch spawn' with --auto-approve (template bypass keys are ignored)".into(),
+        );
     }
     Ok(installed)
 }
@@ -198,16 +245,19 @@ pub fn build_launch_command(
         shell_quote(&db_path.to_string_lossy()),
         shell_quote(&bin_dir.to_string_lossy())
     );
+    let approval = if options.auto_approve {
+        " --auto-approve"
+    } else if role == "developer" && supports_approval_policy(&options.vibe_binary) {
+        " --approval-policy accept-edits"
+    } else {
+        ""
+    };
     let vibe = format!(
         "{} --agent {} --workdir {}{} {}",
         shell_quote(&options.vibe_binary),
         shell_quote(role),
         shell_quote(&cwd.to_string_lossy()),
-        if options.auto_approve {
-            " --auto-approve"
-        } else {
-            ""
-        },
+        approval,
         shell_quote(initial_prompt)
     );
     let _ = agent_id;
@@ -599,4 +649,85 @@ pub fn stop_agent(
         status: "stopped".into(),
         requeued_tasks: if force { active } else { Vec::new() },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modern_templates_keep_identity_but_drop_ignored_permissions() {
+        let developer = render_agent_template(
+            "developer",
+            agent_template("developer").unwrap(),
+            true,
+            true,
+        );
+        assert!(developer.contains("description = \"Implements assigned tasks"));
+        assert!(developer.contains("system_prompt_id = \"developer\""));
+        assert!(!developer.contains("safety ="));
+        assert!(!developer.contains("[tools."));
+        assert!(!developer.contains("bypass_tool_permissions"));
+
+        let orchestrator = render_agent_template(
+            "orchestrator",
+            agent_template("orchestrator").unwrap(),
+            true,
+            false,
+        );
+        assert!(orchestrator.contains("description = \"Coordinates tasks"));
+        assert!(orchestrator.contains("system_prompt_id = \"orchestrator\""));
+        assert!(!orchestrator.contains("safety ="));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modern_launch_uses_accept_edits_only_for_developers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let vibe = temp.path().join("vibe");
+        fs::write(&vibe, "#!/bin/sh\necho '--approval-policy <NAME>'\n").unwrap();
+        let mut permissions = fs::metadata(&vibe).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&vibe, permissions).unwrap();
+        let options = InteractiveOptions {
+            vibe_binary: vibe.to_string_lossy().into_owned(),
+            bin_dir: Some(temp.path().to_path_buf()),
+            ..InteractiveOptions::default()
+        };
+        let db = temp.path().join("orch.db");
+
+        let developer = build_launch_command(
+            &db,
+            "dev-1",
+            "developer",
+            temp.path(),
+            "Implement it",
+            &options,
+        )
+        .unwrap();
+        assert!(developer.contains("--approval-policy accept-edits"));
+
+        let reviewer =
+            build_launch_command(&db, "rev-1", "reviewer", temp.path(), "Review it", &options)
+                .unwrap();
+        assert!(!reviewer.contains("--approval-policy"));
+
+        let automatic = InteractiveOptions {
+            auto_approve: true,
+            ..options
+        };
+        let command = build_launch_command(
+            &db,
+            "dev-1",
+            "developer",
+            temp.path(),
+            "Implement it",
+            &automatic,
+        )
+        .unwrap();
+        assert!(command.contains("--auto-approve"));
+        assert!(!command.contains("accept-edits"));
+    }
 }

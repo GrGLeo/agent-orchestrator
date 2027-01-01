@@ -165,6 +165,8 @@ struct InstallTemplatesArgs {
     agents_dir: Option<PathBuf>,
     #[arg(long)]
     prompts_dir: Option<PathBuf>,
+    #[arg(long, default_value = "vibe")]
+    vibe_binary: String,
     #[arg(long)]
     force: bool,
     #[arg(long)]
@@ -512,6 +514,7 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     &prompts_dir,
                     args.force,
                     args.auto_approve,
+                    &args.vibe_binary,
                 )? {
                     println!("{line}");
                 }

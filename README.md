@@ -23,7 +23,8 @@ cargo install --path .
 
 You can copy `target/release/orch` to another machine with a compatible system
 C library. `herdr` and `vibe` remain external programs and must be installed
-separately.
+separately. Vibe **3.2.10** is verified; older vibe versions use the legacy
+template-permission path described below.
 
 ## Quickstart
 
@@ -88,14 +89,26 @@ Requested changes return the task to `in_progress`.
   a fresh tab.
 - Spawned tickets are delivered once in the launch prompt. Their assign
   message is stored as `ack`, preventing duplicate inbox/watcher notifications.
-- The developer template allows `write_file`, `edit` (vibe 2.23+), and
-  `search_replace` (legacy vibe) without prompts. Bash, git, and other tools
-  keep their normal approval behavior. Full `--auto-approve` remains optional.
+- File-write approval is version-aware:
+  - **vibe 3.2+** — `orch` detects `--approval-policy` and launches developers
+    with `--approval-policy accept-edits`. Template installation omits the
+    `safety`, `permission = "always"`, and `bypass_tool_permissions` keys that
+    these versions ignore. Agent `description`, `display_name`, and
+    `system_prompt_id` are preserved and verified with the 3.2.10 parser.
+  - **Older vibe** — `developer.toml` grants `write_file`, `edit`, and
+    `search_replace` `permission = "always"` directly.
+  - In both cases, bash, git, and other tools keep their normal approval
+    behavior. Full `--auto-approve` remains optional; on vibe 3.2+ it must be
+    selected at launch because custom-agent bypass keys are ignored.
+- Headless developers likewise receive `--approval-policy accept-edits` on
+  vibe 3.2+, allowing file edits in programmatic mode without approving bash.
 
 After changing templates or permissions:
 
 ```bash
 orch agent install-templates --force
+# optional when vibe is not on PATH:
+orch agent install-templates --force --vibe-binary /path/to/vibe
 # restart existing agent tabs
 ```
 

@@ -9,7 +9,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::json;
 
-use crate::agents::shell_quote;
+use crate::agents::{shell_quote, supports_approval_policy};
 use crate::db::{connect, log_event, now, now_plus, transaction, workspace_by_agent};
 use crate::herdr::HerdrClient;
 use crate::model::{Message, Task};
@@ -134,6 +134,8 @@ pub fn run_worker(
         .current_dir(cwd);
     if auto_approve {
         command.arg("--auto-approve");
+    } else if supports_approval_policy(vibe_binary) {
+        command.arg("--approval-policy").arg("accept-edits");
     }
     if let Some(max_turns) = max_turns {
         command.arg("--max-turns").arg(max_turns.to_string());

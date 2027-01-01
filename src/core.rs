@@ -1477,6 +1477,37 @@ fn find_reviewer(
     bail!("no reviewer agent with capacity in the task worktree; spawn one with 'orch spawn --agent rev-1 --role reviewer --task {task_id}'")
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReviewDelivery {
+    Inbox,
+    LaunchPrompt,
+}
+
+impl ReviewDelivery {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::LaunchPrompt => "launch_prompt",
+        }
+    }
+
+    fn message_status(self) -> &'static str {
+        match self {
+            Self::Inbox => "pending",
+            Self::LaunchPrompt => "ack",
+        }
+    }
+}
+
+fn review_delivery_payload(payload_json: &str, delivery: ReviewDelivery) -> Result<String> {
+    let mut payload = serde_json::from_str::<Value>(payload_json)?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("review payload must be a JSON object"))?;
+    object.insert("delivery".into(), json!(delivery.as_str()));
+    Ok(Value::Object(object.clone()).to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn request_review(
     conn: &Connection,
@@ -1485,6 +1516,31 @@ pub fn request_review(
     requester: &str,
     body: Option<&str>,
     origin: &str,
+    force: bool,
+    reason: Option<&str>,
+) -> Result<ReviewResult> {
+    request_review_with_delivery(
+        conn,
+        task_id,
+        reviewer_id,
+        requester,
+        body,
+        origin,
+        ReviewDelivery::Inbox,
+        force,
+        reason,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn request_review_with_delivery(
+    conn: &Connection,
+    task_id: i64,
+    reviewer_id: Option<&str>,
+    requester: &str,
+    body: Option<&str>,
+    origin: &str,
+    delivery: ReviewDelivery,
     force: bool,
     reason: Option<&str>,
 ) -> Result<ReviewResult> {
@@ -1525,6 +1581,13 @@ pub fn request_review(
                         Some(&existing.to_agent),
                         requester,
                     )?;
+                    if delivery == ReviewDelivery::LaunchPrompt {
+                        let payload = review_delivery_payload(&existing.payload_json, delivery)?;
+                        conn.execute(
+                            "UPDATE messages SET status = 'ack', payload_json = ? WHERE id = ?",
+                            (&payload, existing.id),
+                        )?;
+                    }
                     let outbox_id = message_outbox_id(conn, existing.id)?;
                     return Ok(ReviewResult {
                         task_id,
@@ -1591,6 +1654,7 @@ pub fn request_review(
             "branch": &task_workspace.branch,
             "base_commit": &task_workspace.base_commit,
             "head_commit": &head_commit,
+            "delivery": delivery.as_str(),
         })
         .to_string();
         let message_id = insert_message_in_tx(
@@ -1603,7 +1667,7 @@ pub fn request_review(
                 message_type: "review.request",
                 body: &text,
                 payload_json: &payload,
-                status: "pending",
+                status: delivery.message_status(),
                 idempotency_key: None,
                 origin,
                 assignment_id,
@@ -1647,6 +1711,7 @@ pub fn request_review(
                 "message_id": message_id,
                 "from": task.status,
                 "to": "in_review",
+                "delivery": delivery.as_str(),
                 "worktree_path": &task_workspace.worktree_path,
                 "base_commit": &task_workspace.base_commit,
                 "head_commit": &head_commit,

@@ -337,7 +337,7 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
         )
     );
     let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
-    assert_eq!(result["nudged"], serde_json::json!(["rev-1"]));
+    assert_eq!(result["nudged"], serde_json::json!([]));
     let log = std::fs::read_to_string(&env.fake.log).unwrap();
     assert!(
         !log.lines().any(|line| {
@@ -345,6 +345,171 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
                 && line.contains("implemented -> in_review")
         }),
         "orchestrator was nudged about its own review request:\n{log}"
+    );
+}
+
+#[test]
+fn task_scoped_reviewer_launch_is_the_only_review_notification() {
+    let env = Env::new();
+    env.create_task("Review once");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+
+    env.spawn("reviewer-1", "reviewer", Some(1));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "ack"
+    );
+    assert!(scalar(
+        &env.db,
+        "SELECT payload_json FROM messages WHERE type = 'review.request'"
+    )
+    .contains("launch_prompt"));
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(!log.contains(
+        "pending message(s) in your orch inbox. Read them with: orch message inbox --agent reviewer-1"
+    ));
+    let base = scalar(
+        &env.db,
+        "SELECT base_commit FROM review_candidates WHERE task_id = 1",
+    );
+    let head = scalar(
+        &env.db,
+        "SELECT head_commit FROM review_candidates WHERE task_id = 1",
+    );
+    assert!(log.contains(&base), "launch prompt omitted base {base}");
+    assert!(log.contains(&head), "launch prompt omitted head {head}");
+}
+
+#[test]
+fn pending_review_upgraded_to_launch_does_not_emit_a_stale_nudge() {
+    let env = Env::new();
+    env.create_task("Review upgrade");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+    env.register("reviewer-1", "reviewer");
+    run_ok(env.cmd().args([
+        "task",
+        "request-review",
+        "--id",
+        "1",
+        "--reviewer",
+        "reviewer-1",
+    ]));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "pending"
+    );
+
+    env.spawn("reviewer-1", "reviewer", Some(1));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "ack"
+    );
+    assert!(scalar(
+        &env.db,
+        "SELECT payload_json FROM messages WHERE type = 'review.request'"
+    )
+    .contains("launch_prompt"));
+}
+
+#[test]
+fn idle_reviewer_prompt_does_not_duplicate_the_manual_inbox_nudge() {
+    let env = Env::new();
+    env.create_task("Manual review");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+    let worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+    let mut spawn = env.cmd();
+    spawn.args([
+        "spawn",
+        "--agent",
+        "reviewer-1",
+        "--role",
+        "reviewer",
+        "--cwd",
+        &worktree,
+        "--herdr-binary",
+        env.fake.binary(),
+        "--agents-dir",
+        env.agents.to_str().unwrap(),
+        "--prompts-dir",
+        env.prompts.to_str().unwrap(),
+    ]);
+    run_ok(&mut spawn);
+    run_ok(env.cmd().args([
+        "task",
+        "request-review",
+        "--id",
+        "1",
+        "--reviewer",
+        "reviewer-1",
+    ]));
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!(["reviewer-1"]));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "pending"
+    );
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert_eq!(
+        log.matches("orch message inbox --agent reviewer-1").count(),
+        1,
+        "inbox instruction was duplicated:\n{log}"
     );
 }
 

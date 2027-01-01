@@ -59,6 +59,18 @@ fn task_message_review_flow() {
         ),
         "rev-1"
     );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "pending"
+    );
+    assert!(scalar(
+        &db,
+        "SELECT payload_json FROM messages WHERE type = 'review.request'"
+    )
+    .contains("inbox"));
     assert!(
         scalar_i64(
             &db,

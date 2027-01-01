@@ -99,6 +99,12 @@ awaiting review, and `done` = reviewed and approved.
 
 Notification coalescing rules:
 
+- Task-scoped reviewer spawn is the review assignment. Its request is stored as
+  `ack` with `delivery = "launch_prompt"` and the exact candidate is in the
+  prompt, so do not expect or act on a second inbox nudge. Manual and auto-review
+  requests remain pending inbox deliveries.
+- Idle non-orchestrator launch prompts wait for assignment and do not repeat the
+  inbox command. A later manual notification supplies the only inbox instruction.
 - A result report provides details but does not cause a second inbox wake-up.
   After an `implemented`/`blocked` status notification, read the inbox for the
   report and acknowledge it.

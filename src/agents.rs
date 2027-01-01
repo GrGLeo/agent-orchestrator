@@ -7,8 +7,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::core::{
-    active_task_ids_for_agent, assign_task_in_tx, create_task, mark_task_seen, request_review,
-    requeue_task_in_tx, set_task_status_in_tx, AssignRequest, AssignmentDelivery,
+    active_task_ids_for_agent, assign_task_in_tx, create_task, mark_task_seen,
+    request_review_with_delivery, requeue_task_in_tx, set_task_status_in_tx, AssignRequest,
+    AssignmentDelivery, ReviewDelivery, ReviewResult,
 };
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
@@ -208,9 +209,15 @@ pub fn check_templates(agents_dir: &Path, prompts_dir: &Path, roles: &[&str]) ->
 
 pub fn build_initial_prompt(agent_id: &str, role: &str, task: Option<(i64, &str, &str)>) -> String {
     let Some((task_id, title, body)) = task else {
+        if role == "orchestrator" {
+            return format!(
+                "You are '{agent_id}', a {role} agent coordinated through the orch CLI. \
+                 Start by reading your inbox: orch message inbox --agent {agent_id}"
+            );
+        }
         return format!(
             "You are '{agent_id}', a {role} agent coordinated through the orch CLI. \
-             Start by reading your inbox: orch message inbox --agent {agent_id}"
+             Wait for the orchestrator to assign work; you will be notified when it arrives."
         );
     };
     let mut lines = vec![
@@ -245,6 +252,37 @@ pub fn build_initial_prompt(agent_id: &str, role: &str, task: Option<(i64, &str,
             format!("For any other mail, check: orch message inbox --agent {agent_id}"),
         ]);
     }
+    lines.join("\n")
+}
+
+fn build_review_initial_prompt(
+    agent_id: &str,
+    task_id: i64,
+    title: &str,
+    body: &str,
+    review: &ReviewResult,
+) -> String {
+    let mut lines = vec![
+        format!("You are '{agent_id}', a reviewer agent coordinated through the orch CLI."),
+        format!("Task {task_id} ({title}) has been assigned to you for review."),
+    ];
+    if !body.is_empty() {
+        lines.extend([String::new(), "Ticket:".into(), body.to_string()]);
+    }
+    lines.extend([
+        String::new(),
+        "This launch prompt is your review assignment; no separate inbox notification is required.".into(),
+        format!("Worktree: {}", review.worktree_path),
+        format!("Base commit: {}", review.base_commit),
+        format!("Head commit: {}", review.head_commit),
+        format!(
+            "Review the exact candidate in the current task worktree, shared with the developer. \
+             Inspect 'git diff {}..{}' and run tests. Do not edit source files, commit, or leave \
+             the worktree dirty while the task is in_review. Post a review.verdict before changing status.",
+            review.base_commit, review.head_commit
+        ),
+        format!("For any other mail, check: orch message inbox --agent {agent_id}"),
+    ]);
     lines.join("\n")
 }
 
@@ -660,38 +698,53 @@ pub fn spawn_agent(
         let _ = client.tab_close(&tab.tab_id);
         return Err(error);
     }
+    let mut review_result = None;
     if role == "reviewer" {
         if let Some(id) = task_id {
-            if let Err(error) = request_review(
+            match request_review_with_delivery(
                 &conn,
                 id,
                 Some(agent_id),
                 "orchestrator",
                 None,
                 origin,
+                ReviewDelivery::LaunchPrompt,
                 force,
                 reason,
             ) {
-                let _ = client.tab_close(&tab.tab_id);
-                let _ = transaction(&conn, || {
-                    conn.execute("DELETE FROM workspaces WHERE agent_id = ?", [agent_id])?;
-                    Ok(())
-                });
-                return Err(error);
+                Ok(result) => review_result = Some(result),
+                Err(error) => {
+                    let _ = client.tab_close(&tab.tab_id);
+                    let _ = transaction(&conn, || {
+                        conn.execute("DELETE FROM workspaces WHERE agent_id = ?", [agent_id])?;
+                        Ok(())
+                    });
+                    return Err(error);
+                }
             }
         }
     }
-    let initial_prompt = build_initial_prompt(
-        agent_id,
-        role,
-        task_id.map(|id| {
-            (
+    let task_context = task_id.map(|id| {
+        (
+            id,
+            task_title.as_deref().unwrap_or(""),
+            task_body.as_deref().unwrap_or(""),
+        )
+    });
+    let initial_prompt = if role == "reviewer" {
+        match (task_id, review_result.as_ref()) {
+            (Some(id), Some(review)) => build_review_initial_prompt(
+                agent_id,
                 id,
                 task_title.as_deref().unwrap_or(""),
                 task_body.as_deref().unwrap_or(""),
-            )
-        }),
-    );
+                review,
+            ),
+            _ => build_initial_prompt(agent_id, role, task_context),
+        }
+    } else {
+        build_initial_prompt(agent_id, role, task_context)
+    };
     let command =
         build_launch_command(db_path, agent_id, role, &pane_cwd, &initial_prompt, options)?;
     client.pane_run(&tab.pane_id, &command)?;

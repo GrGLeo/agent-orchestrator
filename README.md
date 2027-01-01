@@ -153,6 +153,14 @@ review-entry, and one-task capacity invariants cannot be bypassed. A normal
   deletes that worktree.
 - Spawned tickets are delivered once in the launch prompt. Their assign
   message is stored as `ack`, preventing duplicate inbox/watcher notifications.
+- Task-scoped reviewer spawns use the same coalescing: the review request is
+  stored as `ack` with `delivery = "launch_prompt"`, and the prompt contains the
+  exact worktree, base, and head. Manual `request-review` and auto-review remain
+  `pending` inbox deliveries. Attaching a spawn to an existing pending request
+  upgrades it to launch delivery without a stale second nudge.
+- Idle non-orchestrator launch prompts wait for an assignment rather than
+  repeating the inbox command. A later manual notification supplies the only
+  inbox instruction; the orchestrator retains its startup inbox read.
 - File-write approval is version-aware:
   - **vibe 3.2+** — `orch` detects `--approval-policy` and launches developers
     with `--approval-policy accept-edits`. Template installation omits the

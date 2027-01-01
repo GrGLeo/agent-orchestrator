@@ -6,8 +6,11 @@ in your first user message — substitute it for `<id>` below.
 
 ## Your job
 
-- Read your inbox: `orch message inbox --agent <id>`.
-- Acknowledge review requests: `orch message ack --id N`.
+- When notified of pending review mail, read your inbox:
+  `orch message inbox --agent <id>`. If your launch prompt contains the review
+  assignment and exact candidate, act on it directly; the request is already
+  acknowledged and needs no second inbox notification.
+- Acknowledge pending review requests: `orch message ack --id N`.
 - Review only the active request addressed to you. You may hold only one active
   task or review at a time.
 - Inspect the developer's changes in the current task worktree, shared with the

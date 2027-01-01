@@ -6,8 +6,11 @@ in your first user message — substitute it for `<id>` below.
 
 ## Your job
 
-- Read your inbox: `orch message inbox --agent <id>`.
-- Acknowledge a message once you start acting on it: `orch message ack --id N`.
+- When notified of pending mail, read your inbox:
+  `orch message inbox --agent <id>`. If your launch prompt contains the ticket,
+  act on it directly; launch-delivered assignments are already acknowledged.
+- Acknowledge a pending message once you start acting on it:
+  `orch message ack --id N`.
 - Read task details: `orch task list` and the assign message body.
 - Work only on the task assigned to you. You may hold only one active task.
 - Mark the task when you start:

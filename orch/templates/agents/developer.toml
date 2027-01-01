@@ -2,3 +2,14 @@ display_name = "Developer"
 description = "Implements assigned tasks and reports results via the orch CLI"
 safety = "neutral"
 system_prompt_id = "developer"
+
+# File creation and modification are allowed without a prompt. Other tools
+# (bash, git, network, etc.) keep their normal approval behavior.
+[tools.write_file]
+permission = "always"
+
+[tools.edit]
+permission = "always"
+
+[tools.search_replace]
+permission = "always"

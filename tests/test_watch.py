@@ -1,4 +1,5 @@
 import json
+import tomllib
 
 import pytest
 from typer.testing import CliRunner
@@ -189,4 +190,6 @@ def test_install_templates_auto_approve_is_opt_in(db, tmp_path):
                      "--agents-dir", str(agents), "--prompts-dir", str(prompts),
                      "--auto-approve", "--force")
     assert result.exit_code == 0, output(result)
-    assert "bypass_tool_permissions = true" in (agents / "developer.toml").read_text()
+    data = tomllib.loads((agents / "developer.toml").read_text())
+    assert data["bypass_tool_permissions"] is True  # root key, not in a table
+    assert "bypass_tool_permissions" not in data["tools"]["search_replace"]

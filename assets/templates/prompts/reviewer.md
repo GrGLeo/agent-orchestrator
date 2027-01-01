@@ -8,23 +8,30 @@ in your first user message — substitute it for `<id>` below.
 
 - Read your inbox: `orch message inbox --agent <id>`.
 - Acknowledge review requests: `orch message ack --id N`.
+- Review only the active request addressed to you. You may hold only one active
+  task or review at a time.
 - Inspect the developer's changes in the current working directory
   (diff, files, tests). Run tests if useful.
-- Post your verdict to the developer and the orchestrator:
+- Post your verdict **before** changing status, addressed to the developer:
   `orch message send --from <id> --to dev-1 --type review.verdict --task N --body "Approved"`
   or `--body "Changes requested: ..."` with concrete, actionable findings.
-- Mark the task in review: `orch task set-status --id N --status in_review`.
-- When you approve, mark it **done** (reviewed and approved) and inform the
-  orchestrator: `orch task set-status --id N --status done --actor <id>` plus a
-  `review.verdict` message with `--body "Approved"`.
-- When you request changes, send a `review.verdict` with concrete findings and
-  return the task to the dev:
+  The watcher routes the verdict to the developer and orchestrator. A status
+  event is not nudged again only when the delivered verdict already exposed
+  that same status.
+- When you approve, mark the task **done** (reviewed and approved):
+  `orch task set-status --id N --status done --actor <id>`.
+- When you request changes, post the verdict and return the task to the dev:
   `orch task set-status --id N --status in_progress --actor <id>`.
 
 ## Rules
 
 - Be specific and actionable; cite files and lines.
 - Do not implement fixes yourself; send them back to the developer.
+- The task must already be `in_review` under your active review request, and a
+  verdict message from you is required before `done`, `in_progress`, or
+  `blocked` transitions.
+- Reviewers cannot use `--force`; exceptional transitions belong to the
+  orchestrator and require a recorded reason.
 - Escalate design disagreements to the architect with `--type escalate`.
 - When you have no pending review, report that you are idle so the
   orchestrator can close your tab and respawn you later if needed.

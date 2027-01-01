@@ -1,11 +1,16 @@
 use anyhow::{bail, Result};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{json, Value};
 
-use crate::bus::emit_event;
-use crate::db::{log_event, now, now_plus, require_agent, task_by_id, transaction};
+use crate::bus::{annotate_last_outbox, emit_event};
+use crate::db::{
+    agent_by_id, log_event, now, now_plus, require_agent, task_by_id, transaction_immediate,
+};
 use crate::model::{Event, Message, Task};
+use crate::workflow::{
+    self, ContractError, TransitionAction, TransitionContext, TransitionDecision,
+};
 
 pub const MESSAGE_TYPES: &[&str] = &[
     "assign",
@@ -16,21 +21,148 @@ pub const MESSAGE_TYPES: &[&str] = &[
     "review.verdict",
     "escalate",
 ];
-pub const TASK_STATUSES: &[&str] = &[
-    "open",
-    "assigned",
-    "in_progress",
-    "implemented",
-    "in_review",
-    "done",
-    "blocked",
-];
 
-pub fn validate_status(status: &str) -> Result<()> {
-    if !TASK_STATUSES.contains(&status) {
-        bail!("invalid status '{status}'; expected one of {TASK_STATUSES:?}");
+fn contract_error(
+    code: &'static str,
+    message: impl Into<String>,
+    actor: &str,
+    task_id: Option<i64>,
+    current: Option<&str>,
+    requested: Option<&str>,
+) -> anyhow::Error {
+    ContractError::new(code, message, actor, task_id, current, requested).into()
+}
+
+fn validate_force(
+    actor: &str,
+    task_id: i64,
+    current: &str,
+    requested: &str,
+    force: bool,
+    reason: Option<&str>,
+) -> Result<()> {
+    if force && reason.map(str::trim).unwrap_or("").is_empty() {
+        return Err(contract_error(
+            "force_reason_required",
+            "--force requires a non-empty --reason",
+            actor,
+            Some(task_id),
+            Some(current),
+            Some(requested),
+        ));
+    }
+    if !force && reason.is_some() {
+        return Err(contract_error(
+            "reason_requires_force",
+            "--reason is only valid together with --force",
+            actor,
+            Some(task_id),
+            Some(current),
+            Some(requested),
+        ));
     }
     Ok(())
+}
+
+pub fn validate_status(status: &str) -> Result<()> {
+    workflow::validate_status(status).map_err(Into::into)
+}
+
+fn actor_role(conn: &Connection, actor: &str) -> Result<String> {
+    Ok(agent_by_id(conn, actor)?
+        .ok_or_else(|| {
+            contract_error(
+                "unknown_actor",
+                format!("unknown actor '{actor}'"),
+                actor,
+                None,
+                None,
+                None,
+            )
+        })?
+        .role)
+}
+
+fn latest_message(
+    conn: &Connection,
+    task_id: i64,
+    message_type: &str,
+    to_agent: Option<&str>,
+) -> Result<Option<Message>> {
+    let mut sql = "SELECT * FROM messages WHERE task_id = ? AND type = ?".to_string();
+    if to_agent.is_some() {
+        sql.push_str(" AND to_agent = ?");
+    }
+    sql.push_str(" ORDER BY id DESC LIMIT 1");
+    let mut statement = conn.prepare(&sql)?;
+    let message = if let Some(to_agent) = to_agent {
+        statement
+            .query_row((task_id, message_type, to_agent), Message::from_row)
+            .optional()?
+    } else {
+        statement
+            .query_row((task_id, message_type), Message::from_row)
+            .optional()?
+    };
+    Ok(message)
+}
+
+fn latest_assign_id(conn: &Connection, task_id: i64) -> Result<Option<i64>> {
+    Ok(conn
+        .query_row(
+            "SELECT id FROM messages WHERE task_id = ? AND type = 'assign' ORDER BY id DESC LIMIT 1",
+            [task_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?)
+}
+
+fn annotate_task_event(conn: &Connection, actor: &str, origin: &str, task_id: i64) -> Result<i64> {
+    let assignment_id = latest_assign_id(conn, task_id)?;
+    annotate_last_outbox(conn, actor, origin, assignment_id)
+}
+
+pub(crate) struct NewMessage<'a> {
+    pub thread_id: &'a str,
+    pub task_id: Option<i64>,
+    pub from_agent: &'a str,
+    pub to_agent: &'a str,
+    pub message_type: &'a str,
+    pub body: &'a str,
+    pub payload_json: &'a str,
+    pub status: &'a str,
+    pub idempotency_key: Option<&'a str>,
+    pub origin: &'a str,
+    pub assignment_id: Option<i64>,
+}
+
+pub(crate) fn insert_message_in_tx(conn: &Connection, message: &NewMessage<'_>) -> Result<i64> {
+    conn.execute(
+        "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body, status, payload_json, idempotency_key) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            message.thread_id,
+            message.task_id,
+            message.from_agent,
+            message.to_agent,
+            message.message_type,
+            message.body,
+            message.status,
+            message.payload_json,
+            message.idempotency_key,
+        ),
+    )?;
+    let message_id = conn.last_insert_rowid();
+    let assignment_id = match message.assignment_id {
+        Some(id) => Some(id),
+        None if message.message_type == "assign" => Some(message_id),
+        None => match message.task_id {
+            Some(task_id) => latest_assign_id(conn, task_id)?,
+            None => None,
+        },
+    };
+    annotate_last_outbox(conn, message.from_agent, message.origin, assignment_id)?;
+    Ok(message_id)
 }
 
 pub fn create_task(
@@ -39,13 +171,26 @@ pub fn create_task(
     spec: &str,
     gitlab_issue: Option<&str>,
     actor: &str,
+    origin: &str,
 ) -> Result<i64> {
-    transaction(conn, || {
+    transaction_immediate(conn, || {
+        require_agent(conn, actor)?;
+        if actor_role(conn, actor)? != "orchestrator" {
+            return Err(contract_error(
+                "role_forbidden",
+                "only the orchestrator may create tasks",
+                actor,
+                None,
+                Some("open"),
+                Some("open"),
+            ));
+        }
         conn.execute(
             "INSERT INTO tasks (gitlab_issue, title, spec) VALUES (?, ?, ?)",
             (gitlab_issue, title, spec),
         )?;
         let task_id = conn.last_insert_rowid();
+        annotate_last_outbox(conn, actor, origin, None)?;
         log_event(conn, actor, "task.created", Some(task_id), title)?;
         Ok(task_id)
     })
@@ -85,57 +230,719 @@ pub fn mark_task_seen(conn: &Connection, task_id: i64) -> Result<()> {
     Ok(())
 }
 
-pub fn set_task_status(conn: &Connection, task_id: i64, status: &str, actor: &str) -> Result<()> {
-    validate_status(status)?;
-    transaction(conn, || {
-        let updated = conn.execute(
-            "UPDATE tasks SET status = ? WHERE id = ?",
-            (status, task_id),
+fn latest_review_request(conn: &Connection, task_id: i64) -> Result<Option<Message>> {
+    latest_message(conn, task_id, "review.request", None)
+}
+
+fn reviewer_verdict(conn: &Connection, task_id: i64, reviewer: &str) -> Result<Option<Message>> {
+    let mut statement = conn.prepare(
+        "SELECT * FROM messages WHERE task_id = ? AND type = 'review.verdict' \
+         AND from_agent = ? ORDER BY id DESC LIMIT 1",
+    )?;
+    Ok(statement
+        .query_row((task_id, reviewer), Message::from_row)
+        .optional()?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_forced_transition(
+    conn: &Connection,
+    task_id: i64,
+    actor: &str,
+    origin: &str,
+    from: &str,
+    to: &str,
+    reason: &str,
+    assignment_id: Option<i64>,
+) -> Result<()> {
+    let detail = json!({"from": from, "to": to, "reason": reason, "origin": origin}).to_string();
+    log_event(conn, actor, "task.force_transition", Some(task_id), &detail)?;
+    emit_event(
+        conn,
+        "task.force_transition",
+        actor,
+        json!({"from": from, "to": to, "reason": reason}),
+        Some(task_id),
+        Some(&format!("task-{task_id}")),
+        origin,
+        assignment_id,
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn set_task_status_in_tx(
+    conn: &Connection,
+    task_id: i64,
+    status: &str,
+    actor: &str,
+    origin: &str,
+    force: bool,
+    reason: Option<&str>,
+    action: TransitionAction,
+) -> Result<bool> {
+    let task = task_by_id(conn, task_id)?.ok_or_else(|| {
+        contract_error(
+            "task_not_found",
+            format!("task {task_id} not found"),
+            actor,
+            Some(task_id),
+            None,
+            Some(status),
+        )
+    })?;
+    let role = actor_role(conn, actor)?;
+    let review_request = latest_review_request(conn, task_id)?;
+    let reviewer_matches = review_request
+        .as_ref()
+        .map(|message| message.to_agent == actor)
+        .unwrap_or(false);
+    let verdict = if role == "reviewer" {
+        reviewer_verdict(conn, task_id, actor)?.filter(|message| {
+            message.to_agent == "orchestrator"
+                || Some(message.to_agent.as_str()) == task.assignee.as_deref()
+        })
+    } else {
+        None
+    };
+    let context = TransitionContext {
+        actor,
+        actor_role: &role,
+        task_id,
+        action,
+        assignee_matches: task.assignee.as_deref() == Some(actor),
+        reviewer_matches,
+        verdict_message_id: verdict.as_ref().map(|message| message.id),
+        force,
+        reason,
+    };
+    let decision = workflow::check_transition(&task.status, status, &context)?;
+    if decision == TransitionDecision::Noop {
+        return Ok(false);
+    }
+    let assignment_id = latest_assign_id(conn, task_id)?;
+    if decision == TransitionDecision::Forced {
+        record_forced_transition(
+            conn,
+            task_id,
+            actor,
+            origin,
+            &task.status,
+            status,
+            reason.unwrap_or(""),
+            assignment_id,
         )?;
-        if updated == 0 {
-            bail!("task {task_id} not found");
+    }
+    if task.status == "in_review" && status != "in_review" {
+        conn.execute(
+            "UPDATE messages SET status = 'done' WHERE task_id = ? AND type = 'review.request' \
+             AND status IN ('pending', 'ack')",
+            [task_id],
+        )?;
+    }
+    if status == "done" {
+        conn.execute(
+            "UPDATE messages SET status = 'done' WHERE task_id = ? AND type = 'assign' \
+             AND status IN ('pending', 'ack')",
+            [task_id],
+        )?;
+    }
+    let updated = conn.execute(
+        "UPDATE tasks SET status = ?, \
+         lease_expires = CASE WHEN ? = 'done' THEN NULL ELSE lease_expires END \
+         WHERE id = ? AND status = ? AND assignee IS ?",
+        (&status, &status, task_id, &task.status, &task.assignee),
+    )?;
+    if updated != 1 {
+        return Err(contract_error(
+            "concurrent_modification",
+            "task changed while the transition was being applied; retry",
+            actor,
+            Some(task_id),
+            Some(&task.status),
+            Some(status),
+        ));
+    }
+    annotate_task_event(conn, actor, origin, task_id)?;
+    log_event(
+        conn,
+        actor,
+        "task.status_changed",
+        Some(task_id),
+        &json!({"from": &task.status, "to": status, "origin": origin, "forced": decision == TransitionDecision::Forced, "reason": reason}).to_string(),
+    )?;
+    if status == "blocked" {
+        if let Some(reason) = reason {
+            emit_event(
+                conn,
+                "task.blocked",
+                actor,
+                json!({"from": &task.status, "to": status, "reason": reason}),
+                Some(task_id),
+                Some(&format!("task-{task_id}")),
+                origin,
+                assignment_id,
+            )?;
         }
-        log_event(conn, actor, "task.status_changed", Some(task_id), status)?;
-        if actor == "orchestrator" && status != "implemented" {
-            mark_task_seen(conn, task_id)?;
+    }
+    if actor == "orchestrator" && status != "implemented" {
+        mark_task_seen(conn, task_id)?;
+    }
+    if role == "reviewer" {
+        if let Some(verdict) = verdict {
+            log_event(
+                conn,
+                actor,
+                "task.review_verdict_applied",
+                Some(task_id),
+                &format!("verdict message {} -> {}", verdict.id, status),
+            )?;
         }
-        Ok(())
+    }
+    Ok(true)
+}
+
+pub fn set_task_status(
+    conn: &Connection,
+    task_id: i64,
+    status: &str,
+    actor: &str,
+    origin: &str,
+    force: bool,
+    reason: Option<&str>,
+) -> Result<bool> {
+    transaction_immediate(conn, || {
+        set_task_status_in_tx(
+            conn,
+            task_id,
+            status,
+            actor,
+            origin,
+            force,
+            reason,
+            TransitionAction::SetStatus,
+        )
     })
 }
 
-pub fn requeue_expired(conn: &Connection, at: Option<&str>) -> Result<Vec<i64>> {
+pub(crate) fn requeue_task_in_tx(
+    conn: &Connection,
+    task_id: i64,
+    actor: &str,
+    origin: &str,
+    force: bool,
+    reason: Option<&str>,
+) -> Result<bool> {
+    let task = task_by_id(conn, task_id)?.ok_or_else(|| {
+        contract_error(
+            "task_not_found",
+            format!("task {task_id} not found"),
+            actor,
+            Some(task_id),
+            None,
+            Some("open"),
+        )
+    })?;
+    let role = actor_role(conn, actor)?;
+    let context = TransitionContext {
+        actor,
+        actor_role: &role,
+        task_id,
+        action: TransitionAction::Requeue,
+        assignee_matches: task.assignee.as_deref() == Some(actor),
+        reviewer_matches: false,
+        verdict_message_id: None,
+        force,
+        reason,
+    };
+    let decision = workflow::check_transition(&task.status, "open", &context)?;
+    let event_changed = task.status != "open" || task.assignee.is_some();
+    let changed = event_changed || task.lease_expires.is_some();
+    if !changed {
+        conn.execute(
+            "UPDATE messages SET status = 'done' WHERE task_id = ? AND type IN ('assign', 'review.request') \
+             AND status IN ('pending', 'ack')",
+            [task_id],
+        )?;
+        return Ok(false);
+    }
+    let assignment_id = latest_assign_id(conn, task_id)?;
+    if decision == TransitionDecision::Forced {
+        record_forced_transition(
+            conn,
+            task_id,
+            actor,
+            origin,
+            &task.status,
+            "open",
+            reason.unwrap_or(""),
+            assignment_id,
+        )?;
+    }
+    conn.execute(
+        "UPDATE messages SET status = 'done' WHERE task_id = ? AND type IN ('assign', 'review.request') \
+         AND status IN ('pending', 'ack')",
+        [task_id],
+    )?;
+    let updated = conn.execute(
+        "UPDATE tasks SET status = 'open', assignee = NULL, lease_expires = NULL \
+         WHERE id = ? AND status = ? AND assignee IS ?",
+        (task_id, &task.status, &task.assignee),
+    )?;
+    if updated != 1 {
+        return Err(contract_error(
+            "concurrent_modification",
+            "task changed while it was being requeued; retry",
+            actor,
+            Some(task_id),
+            Some(&task.status),
+            Some("open"),
+        ));
+    }
+    if event_changed {
+        annotate_task_event(conn, actor, origin, task_id)?;
+        log_event(
+            conn,
+            actor,
+            "task.requeued",
+            Some(task_id),
+            &json!({"from": task.status, "origin": origin, "forced": decision == TransitionDecision::Forced}).to_string(),
+        )?;
+    }
+    if actor == "orchestrator" && changed {
+        mark_task_seen(conn, task_id)?;
+    }
+    Ok(changed)
+}
+
+pub fn requeue_expired(conn: &Connection, at: Option<&str>, origin: &str) -> Result<Vec<i64>> {
     let at = at.map(str::to_string).unwrap_or_else(now);
     let mut statement = conn.prepare(
         "SELECT id FROM tasks WHERE status IN ('assigned', 'in_progress') \
-         AND lease_expires < ?",
+         AND lease_expires < ? ORDER BY id",
     )?;
     let task_ids = statement
         .query_map([at], |row| row.get::<_, i64>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    for task_id in &task_ids {
-        conn.execute(
-            "UPDATE tasks SET status = 'open', assignee = NULL, lease_expires = NULL \
-             WHERE id = ?",
-            [task_id],
-        )?;
-        conn.execute(
-            "UPDATE messages SET status = 'pending' \
-             WHERE task_id = ? AND type = 'assign' AND status = 'ack'",
-            [task_id],
-        )?;
-        log_event(
-            conn,
-            "orchestrator",
-            "task.requeued",
-            Some(*task_id),
-            "lease expired",
-        )?;
+    drop(statement);
+    let mut requeued = Vec::new();
+    for task_id in task_ids {
+        if requeue_task_in_tx(conn, task_id, "orchestrator", origin, false, None)? {
+            requeued.push(task_id);
+        }
     }
-    Ok(task_ids)
+    Ok(requeued)
 }
 
-pub fn requeue_expired_tx(conn: &Connection) -> Result<Vec<i64>> {
-    transaction(conn, || requeue_expired(conn, None))
+pub fn requeue_expired_tx(conn: &Connection, origin: &str) -> Result<Vec<i64>> {
+    transaction_immediate(conn, || requeue_expired(conn, None, origin))
+}
+
+pub(crate) fn active_task_ids_for_agent(conn: &Connection, agent_id: &str) -> Result<Vec<i64>> {
+    let mut statement = conn.prepare(
+        "SELECT DISTINCT task_id FROM (\
+             SELECT id AS task_id FROM tasks WHERE assignee = ? AND status != 'done' \
+             UNION \
+             SELECT m.task_id FROM messages m JOIN tasks t ON t.id = m.task_id \
+             WHERE m.to_agent = ? AND m.type = 'assign' \
+               AND m.status IN ('pending', 'ack') AND t.status != 'done' \
+             UNION \
+             SELECT m.task_id FROM messages m JOIN tasks t ON t.id = m.task_id \
+             WHERE m.to_agent = ? AND m.type = 'review.request' AND t.status = 'in_review' \
+               AND m.id = (\
+                   SELECT MAX(m2.id) FROM messages m2 \
+                   WHERE m2.task_id = m.task_id AND m2.type = 'review.request'\
+               )\
+         ) ORDER BY task_id",
+    )?;
+    let ids = statement
+        .query_map([agent_id, agent_id, agent_id], |row| row.get::<_, i64>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(ids)
+}
+
+pub(crate) fn ensure_agent_capacity(
+    conn: &Connection,
+    agent_id: &str,
+    task_id: i64,
+    actor: &str,
+) -> Result<()> {
+    let active = active_task_ids_for_agent(conn, agent_id)?
+        .into_iter()
+        .filter(|id| *id != task_id)
+        .collect::<Vec<_>>();
+    if active.is_empty() {
+        return Ok(());
+    }
+    Err(contract_error(
+        "agent_capacity_conflict",
+        format!("agent '{agent_id}' already has active tasks {active:?}; finish, requeue, or reassign them first"),
+        actor,
+        Some(task_id),
+        None,
+        Some("assigned"),
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AssignmentDelivery {
+    Inbox,
+    LaunchPrompt,
+}
+
+impl AssignmentDelivery {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Inbox => "inbox",
+            Self::LaunchPrompt => "launch_prompt",
+        }
+    }
+
+    fn message_status(self) -> &'static str {
+        match self {
+            Self::Inbox => "pending",
+            Self::LaunchPrompt => "ack",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct AssignRequest<'a> {
+    pub task_id: i64,
+    pub agent_id: &'a str,
+    pub actor: &'a str,
+    pub thread_id: &'a str,
+    pub body: &'a str,
+    pub payload_json: &'a str,
+    pub idempotency_key: Option<&'a str>,
+    pub force: bool,
+    pub reason: Option<&'a str>,
+    pub origin: &'a str,
+    pub delivery: AssignmentDelivery,
+    pub lease_expires: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SendOutcome {
+    pub message_id: i64,
+    pub thread_id: String,
+    pub duplicate: bool,
+}
+
+fn active_assign_for_task(conn: &Connection, task_id: i64) -> Result<Option<Message>> {
+    Ok(conn
+        .query_row(
+            "SELECT * FROM messages WHERE task_id = ? AND type = 'assign' \
+             AND status IN ('pending', 'ack') ORDER BY id DESC LIMIT 1",
+            [task_id],
+            Message::from_row,
+        )
+        .optional()?)
+}
+
+fn assignment_payload(payload_json: &str, delivery: AssignmentDelivery) -> Result<String> {
+    let mut payload = serde_json::from_str::<Value>(payload_json)?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("assignment payload must be a JSON object"))?;
+    object.insert("delivery".into(), json!(delivery.as_str()));
+    Ok(Value::Object(object.clone()).to_string())
+}
+
+fn update_assignment_in_tx(
+    conn: &Connection,
+    task: &Task,
+    request: &AssignRequest<'_>,
+    message_id: i64,
+) -> Result<()> {
+    let new_status = if matches!(task.status.as_str(), "open" | "blocked") {
+        "assigned"
+    } else {
+        &task.status
+    };
+    let event_changed =
+        new_status != task.status || task.assignee.as_deref() != Some(request.agent_id);
+    let changed = event_changed || task.lease_expires.as_deref() != request.lease_expires;
+    if !changed {
+        return Ok(());
+    }
+    if new_status != task.status {
+        let role = actor_role(conn, request.actor)?;
+        let context = TransitionContext {
+            actor: request.actor,
+            actor_role: &role,
+            task_id: task.id,
+            action: TransitionAction::Assign,
+            assignee_matches: false,
+            reviewer_matches: false,
+            verdict_message_id: None,
+            force: request.force,
+            reason: request.reason,
+        };
+        let decision = workflow::check_transition(&task.status, new_status, &context)?;
+        if decision == TransitionDecision::Forced {
+            record_forced_transition(
+                conn,
+                task.id,
+                request.actor,
+                request.origin,
+                &task.status,
+                new_status,
+                request.reason.unwrap_or(""),
+                Some(message_id),
+            )?;
+        }
+    }
+    let updated = conn.execute(
+        "UPDATE tasks SET status = ?, assignee = ?, lease_expires = ? \
+         WHERE id = ? AND status = ? AND assignee IS ? AND lease_expires IS ?",
+        (
+            new_status,
+            request.agent_id,
+            request.lease_expires,
+            task.id,
+            &task.status,
+            &task.assignee,
+            &task.lease_expires,
+        ),
+    )?;
+    if updated != 1 {
+        return Err(contract_error(
+            "concurrent_modification",
+            "task changed while assignment was being applied; retry",
+            request.actor,
+            Some(task.id),
+            Some(&task.status),
+            Some(new_status),
+        ));
+    }
+    if event_changed {
+        annotate_last_outbox(conn, request.actor, request.origin, Some(message_id))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn assign_task_in_tx(
+    conn: &Connection,
+    request: &AssignRequest<'_>,
+) -> Result<SendOutcome> {
+    let role = actor_role(conn, request.actor)?;
+    if role != "orchestrator" {
+        return Err(contract_error(
+            "role_forbidden",
+            "only the orchestrator may assign tasks",
+            request.actor,
+            Some(request.task_id),
+            None,
+            Some("assigned"),
+        ));
+    }
+    let target = agent_by_id(conn, request.agent_id)?.ok_or_else(|| {
+        contract_error(
+            "unknown_actor",
+            format!("unknown agent '{}'", request.agent_id),
+            request.actor,
+            Some(request.task_id),
+            None,
+            Some("assigned"),
+        )
+    })?;
+    if target.role == "orchestrator" {
+        return Err(contract_error(
+            "role_forbidden",
+            "the orchestrator cannot be assigned a task",
+            request.actor,
+            Some(request.task_id),
+            None,
+            Some("assigned"),
+        ));
+    }
+    let task = task_by_id(conn, request.task_id)?.ok_or_else(|| {
+        contract_error(
+            "task_not_found",
+            format!("task {} not found", request.task_id),
+            request.actor,
+            Some(request.task_id),
+            None,
+            Some("assigned"),
+        )
+    })?;
+    validate_force(
+        request.actor,
+        task.id,
+        &task.status,
+        "assigned",
+        request.force,
+        request.reason,
+    )?;
+    if let Some(key) = request.idempotency_key {
+        if let Some(existing) = conn
+            .query_row(
+                "SELECT id, thread_id FROM messages WHERE idempotency_key = ?",
+                [key],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        {
+            return Ok(SendOutcome {
+                message_id: existing.0,
+                thread_id: existing.1,
+                duplicate: true,
+            });
+        }
+    }
+    if task.status == "done" {
+        return Err(contract_error(
+            "invalid_transition",
+            "done tasks must be reopened before assignment",
+            request.actor,
+            Some(task.id),
+            Some(&task.status),
+            Some("assigned"),
+        ));
+    }
+
+    let active = active_assign_for_task(conn, task.id)?;
+    if let Some(existing) = active.as_ref() {
+        if existing.to_agent == request.agent_id && !request.force {
+            ensure_agent_capacity(conn, request.agent_id, task.id, request.actor)?;
+            if request.delivery == AssignmentDelivery::LaunchPrompt {
+                let payload = assignment_payload(request.payload_json, request.delivery)?;
+                conn.execute(
+                    "UPDATE messages SET status = 'ack', body = ?, payload_json = ? WHERE id = ?",
+                    (&request.body, &payload, existing.id),
+                )?;
+                update_assignment_in_tx(conn, &task, request, existing.id)?;
+            }
+            return Ok(SendOutcome {
+                message_id: existing.id,
+                thread_id: existing.thread_id.clone(),
+                duplicate: true,
+            });
+        }
+        if existing.to_agent != request.agent_id && !request.force {
+            return Err(contract_error(
+                "reassignment_requires_force",
+                format!(
+                    "task {} is actively assigned to '{}'; use --force with --reason to reassign",
+                    task.id, existing.to_agent
+                ),
+                request.actor,
+                Some(task.id),
+                Some(&task.status),
+                Some("assigned"),
+            ));
+        }
+    }
+    if task.assignee.as_deref().is_some()
+        && task.assignee.as_deref() != Some(request.agent_id)
+        && !request.force
+    {
+        return Err(contract_error(
+            "reassignment_requires_force",
+            format!(
+                "task {} belongs to '{}'; use --force with --reason to reassign",
+                task.id,
+                task.assignee.as_deref().unwrap_or("")
+            ),
+            request.actor,
+            Some(task.id),
+            Some(&task.status),
+            Some("assigned"),
+        ));
+    }
+    if active.is_none() && !request.force {
+        if let Some(existing) = latest_message(conn, task.id, "assign", Some(request.agent_id))? {
+            if task.assignee.as_deref() == Some(request.agent_id) {
+                ensure_agent_capacity(conn, request.agent_id, task.id, request.actor)?;
+                if request.delivery == AssignmentDelivery::LaunchPrompt {
+                    let payload = assignment_payload(request.payload_json, request.delivery)?;
+                    conn.execute(
+                        "UPDATE messages SET status = 'ack', body = ?, payload_json = ? WHERE id = ?",
+                        (&request.body, &payload, existing.id),
+                    )?;
+                    update_assignment_in_tx(conn, &task, request, existing.id)?;
+                }
+                return Ok(SendOutcome {
+                    message_id: existing.id,
+                    thread_id: existing.thread_id,
+                    duplicate: true,
+                });
+            }
+        }
+    }
+
+    ensure_agent_capacity(conn, request.agent_id, task.id, request.actor)?;
+    conn.execute(
+        "UPDATE messages SET status = 'done' WHERE task_id = ? AND type = 'assign' \
+         AND status IN ('pending', 'ack')",
+        [task.id],
+    )?;
+    let payload = assignment_payload(request.payload_json, request.delivery)?;
+    let message_id = insert_message_in_tx(
+        conn,
+        &NewMessage {
+            thread_id: request.thread_id,
+            task_id: Some(task.id),
+            from_agent: request.actor,
+            to_agent: request.agent_id,
+            message_type: "assign",
+            body: request.body,
+            payload_json: &payload,
+            status: request.delivery.message_status(),
+            idempotency_key: request.idempotency_key,
+            origin: request.origin,
+            assignment_id: None,
+        },
+    )?;
+    update_assignment_in_tx(conn, &task, request, message_id)?;
+    if request.force {
+        let detail = json!({
+            "message_id": message_id,
+            "previous_assignee": task.assignee,
+            "assignee": request.agent_id,
+            "reason": request.reason.unwrap_or(""),
+            "origin": request.origin,
+        })
+        .to_string();
+        log_event(
+            conn,
+            request.actor,
+            "task.assignment_forced",
+            Some(task.id),
+            &detail,
+        )?;
+        emit_event(
+            conn,
+            "task.assignment_forced",
+            request.actor,
+            serde_json::from_str(&detail)?,
+            Some(task.id),
+            Some(&format!("task-{}", task.id)),
+            request.origin,
+            Some(message_id),
+        )?;
+    }
+    log_event(
+        conn,
+        request.actor,
+        "task.assigned",
+        Some(task.id),
+        &format!(
+            "message {} to {} (delivered {})",
+            message_id,
+            request.agent_id,
+            request.delivery.as_str()
+        ),
+    )?;
+    if request.actor == "orchestrator" {
+        mark_task_seen(conn, task.id)?;
+    }
+    Ok(SendOutcome {
+        message_id,
+        thread_id: request.thread_id.into(),
+        duplicate: false,
+    })
 }
 
 pub fn claim_task(
@@ -144,11 +951,11 @@ pub fn claim_task(
     orchestrator: &str,
     lease_seconds: i64,
 ) -> Result<Option<Task>> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let result = (|| -> Result<Option<Task>> {
+    transaction_immediate(conn, || {
         require_agent(conn, agent)?;
         require_agent(conn, orchestrator)?;
-        requeue_expired(conn, None)?;
+        requeue_expired(conn, None, workflow::origin::CLI)?;
+        ensure_agent_capacity(conn, agent, 0, orchestrator)?;
         let task = conn
             .query_row(
                 "SELECT * FROM tasks WHERE status = 'open' ORDER BY id LIMIT 1",
@@ -160,74 +967,32 @@ pub fn claim_task(
             return Ok(None);
         };
         let lease = now_plus(lease_seconds);
-        let claimed = conn
-            .query_row(
-                "UPDATE tasks SET status = 'assigned', assignee = ?, lease_expires = ? \
-                 WHERE id = ? AND status = 'open' RETURNING *",
-                (agent, &lease, task.id),
-                Task::from_row,
-            )
-            .optional()?;
-        let Some(claimed) = claimed else {
-            bail!("lost a claim race; retry");
+        let body = if task.spec.is_empty() {
+            task.title.clone()
+        } else {
+            task.spec.clone()
         };
-        conn.execute(
-            "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body) \
-             VALUES (?, ?, ?, ?, 'assign', ?)",
-            (
-                format!("task-{}", claimed.id),
-                claimed.id,
-                orchestrator,
-                agent,
-                if claimed.spec.is_empty() {
-                    &claimed.title
-                } else {
-                    &claimed.spec
-                },
-            ),
-        )?;
-        log_event(
+        let thread = format!("task-{}", task.id);
+        assign_task_in_tx(
             conn,
-            agent,
-            "task.claimed",
-            Some(claimed.id),
-            &claimed.title,
+            &AssignRequest {
+                task_id: task.id,
+                agent_id: agent,
+                actor: orchestrator,
+                thread_id: &thread,
+                body: &body,
+                payload_json: "{}",
+                idempotency_key: None,
+                force: false,
+                reason: None,
+                origin: workflow::origin::CLI,
+                delivery: AssignmentDelivery::Inbox,
+                lease_expires: Some(&lease),
+            },
         )?;
-        Ok(Some(claimed))
-    })();
-    match result {
-        Ok(Some(task)) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(Some(task))
-        }
-        Ok(None) => {
-            conn.execute_batch("ROLLBACK")?;
-            Ok(None)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
-}
-
-#[derive(Debug, Serialize)]
-pub struct SendOutcome {
-    pub message_id: i64,
-    pub thread_id: String,
-    pub duplicate: bool,
-}
-
-pub fn active_assign(conn: &Connection, task_id: i64, to_agent: &str) -> Result<Option<Message>> {
-    Ok(conn
-        .query_row(
-            "SELECT * FROM messages WHERE task_id = ? AND to_agent = ? \
-             AND type = 'assign' AND status IN ('pending', 'ack') \
-             ORDER BY id DESC LIMIT 1",
-            (task_id, to_agent),
-            Message::from_row,
-        )
-        .optional()?)
+        log_event(conn, agent, "task.claimed", Some(task.id), &task.title)?;
+        task_by_id(conn, task.id)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,6 +1007,8 @@ pub fn send_message(
     payload_json: &str,
     idempotency_key: Option<&str>,
     force: bool,
+    reason: Option<&str>,
+    origin: &str,
 ) -> Result<SendOutcome> {
     if !MESSAGE_TYPES.contains(&message_type) {
         bail!("invalid type '{message_type}'; expected one of {MESSAGE_TYPES:?}");
@@ -252,59 +1019,80 @@ pub fn send_message(
             .map(|id| format!("task-{id}"))
             .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string())
     });
-    transaction(conn, || {
+    transaction_immediate(conn, || {
         require_agent(conn, from_agent)?;
         require_agent(conn, to_agent)?;
+        if message_type == "assign" {
+            let task_id = task_id.ok_or_else(|| {
+                contract_error(
+                    "assignment_task_required",
+                    "assign messages require --task",
+                    from_agent,
+                    None,
+                    None,
+                    Some("assigned"),
+                )
+            })?;
+            return assign_task_in_tx(
+                conn,
+                &AssignRequest {
+                    task_id,
+                    agent_id: to_agent,
+                    actor: from_agent,
+                    thread_id: &thread,
+                    body,
+                    payload_json,
+                    idempotency_key,
+                    force,
+                    reason,
+                    origin,
+                    delivery: AssignmentDelivery::Inbox,
+                    lease_expires: None,
+                },
+            );
+        }
+        if force || reason.is_some() {
+            return Err(contract_error(
+                "force_not_supported",
+                "--force and --reason are only supported for assign messages",
+                from_agent,
+                task_id,
+                None,
+                Some(message_type),
+            ));
+        }
         if let Some(key) = idempotency_key {
             let existing = conn
                 .query_row(
-                    "SELECT id FROM messages WHERE idempotency_key = ?",
+                    "SELECT id, thread_id FROM messages WHERE idempotency_key = ?",
                     [key],
-                    |row| row.get::<_, i64>(0),
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
                 )
                 .optional()?;
-            if let Some(message_id) = existing {
+            if let Some((message_id, thread_id)) = existing {
                 return Ok(SendOutcome {
                     message_id,
-                    thread_id: thread.clone(),
+                    thread_id,
                     duplicate: true,
                 });
             }
         }
-        if message_type == "assign" {
-            if let Some(task_id) = task_id {
-                if let Some(existing) = active_assign(conn, task_id, to_agent)? {
-                    if !force {
-                        return Ok(SendOutcome {
-                            message_id: existing.id,
-                            thread_id: existing.thread_id,
-                            duplicate: true,
-                        });
-                    }
-                    conn.execute(
-                        "UPDATE messages SET status = 'done' WHERE task_id = ? \
-                         AND to_agent = ? AND type = 'assign' \
-                         AND status IN ('pending', 'ack')",
-                        (task_id, to_agent),
-                    )?;
-                }
-            }
-        }
-        conn.execute(
-            "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body, \
-             payload_json, idempotency_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                &thread,
+        let message_id = insert_message_in_tx(
+            conn,
+            &NewMessage {
+                thread_id: &thread,
                 task_id,
                 from_agent,
                 to_agent,
                 message_type,
                 body,
                 payload_json,
+                status: "pending",
                 idempotency_key,
-            ),
+                origin,
+                assignment_id: None,
+            },
         )?;
-        let message_id = conn.last_insert_rowid();
         log_event(
             conn,
             from_agent,
@@ -336,7 +1124,7 @@ pub fn list_messages(conn: &Connection, agent_id: &str, include_all: bool) -> Re
 
 pub fn ack_message(conn: &Connection, message_id: i64, done: bool) -> Result<Message> {
     let status = if done { "done" } else { "ack" };
-    transaction(conn, || {
+    transaction_immediate(conn, || {
         let message = conn
             .query_row(
                 "UPDATE messages SET status = ? WHERE id = ? RETURNING *",
@@ -381,9 +1169,26 @@ pub struct ReviewResult {
     pub message_id: i64,
     pub status: String,
     pub outbox_id: i64,
+    pub duplicate: bool,
 }
 
-pub fn find_reviewer(conn: &Connection, reviewer_id: Option<&str>) -> Result<String> {
+fn message_outbox_id(conn: &Connection, message_id: i64) -> Result<i64> {
+    Ok(conn
+        .query_row(
+            "SELECT MAX(id) FROM outbox WHERE event_type = 'message.created' \
+             AND json_extract(payload_json, '$.data.message_id') = ?",
+            [message_id],
+            |row| row.get::<_, Option<i64>>(0),
+        )?
+        .unwrap_or(0))
+}
+
+fn find_reviewer(
+    conn: &Connection,
+    reviewer_id: Option<&str>,
+    task_id: i64,
+    requester: &str,
+) -> Result<String> {
     if let Some(reviewer_id) = reviewer_id {
         let found = conn
             .query_row(
@@ -392,32 +1197,107 @@ pub fn find_reviewer(conn: &Connection, reviewer_id: Option<&str>) -> Result<Str
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        return found.ok_or_else(|| anyhow::anyhow!("reviewer '{reviewer_id}' not found"));
+        if found.is_none() {
+            bail!("reviewer '{reviewer_id}' not found");
+        }
+        ensure_agent_capacity(conn, reviewer_id, task_id, requester)?;
+        return Ok(reviewer_id.into());
     }
-    conn.query_row(
-        "SELECT id FROM agents WHERE role = 'reviewer' ORDER BY id LIMIT 1",
-        [],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()?
-    .ok_or_else(|| {
-        anyhow::anyhow!(
-            "no reviewer agent registered; spawn one with 'orch spawn --agent rev-1 --role reviewer'"
-        )
-    })
+    let mut statement =
+        conn.prepare("SELECT id FROM agents WHERE role = 'reviewer' ORDER BY id")?;
+    let reviewers = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for reviewer in reviewers {
+        let busy = active_task_ids_for_agent(conn, &reviewer)?
+            .into_iter()
+            .any(|id| id != task_id);
+        if !busy {
+            return Ok(reviewer);
+        }
+    }
+    bail!("no reviewer agent with capacity; spawn one with 'orch spawn --agent rev-1 --role reviewer'")
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn request_review(
     conn: &Connection,
     task_id: i64,
     reviewer_id: Option<&str>,
     requester: &str,
     body: Option<&str>,
+    origin: &str,
+    force: bool,
+    reason: Option<&str>,
 ) -> Result<ReviewResult> {
-    transaction(conn, || {
-        let task = task_by_id(conn, task_id)?
-            .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
-        let reviewer = find_reviewer(conn, reviewer_id)?;
+    transaction_immediate(conn, || {
+        let task = task_by_id(conn, task_id)?.ok_or_else(|| {
+            contract_error(
+                "task_not_found",
+                format!("task {task_id} not found"),
+                requester,
+                Some(task_id),
+                None,
+                Some("in_review"),
+            )
+        })?;
+        let role = actor_role(conn, requester)?;
+        if role != "orchestrator" {
+            return Err(contract_error(
+                "role_forbidden",
+                "only the orchestrator may request review",
+                requester,
+                Some(task_id),
+                Some(&task.status),
+                Some("in_review"),
+            ));
+        }
+        validate_force(requester, task_id, &task.status, "in_review", force, reason)?;
+        let existing = latest_review_request(conn, task_id)?;
+        if task.status == "in_review" {
+            if let Some(existing) = existing {
+                let same_reviewer = reviewer_id
+                    .map(|id| id == existing.to_agent)
+                    .unwrap_or(true);
+                if same_reviewer && !force {
+                    let outbox_id = message_outbox_id(conn, existing.id)?;
+                    return Ok(ReviewResult {
+                        task_id,
+                        reviewer_id: existing.to_agent,
+                        message_id: existing.id,
+                        status: "in_review".into(),
+                        outbox_id,
+                        duplicate: true,
+                    });
+                }
+            }
+            return Err(contract_error(
+                "invalid_transition",
+                "request_review requires implemented; return the task to implemented before another review",
+                requester,
+                Some(task_id),
+                Some(&task.status),
+                Some("in_review"),
+            ));
+        }
+        if task.status != "implemented" {
+            return Err(contract_error(
+                "invalid_transition",
+                "request_review requires implemented status",
+                requester,
+                Some(task_id),
+                Some(&task.status),
+                Some("in_review"),
+            ));
+        }
+        let reviewer = find_reviewer(conn, reviewer_id, task_id, requester)?;
+        if let Some(previous) = existing {
+            conn.execute(
+                "UPDATE messages SET status = 'done' WHERE id = ? AND status IN ('pending', 'ack')",
+                [previous.id],
+            )?;
+        }
         let text = body.map(str::to_string).unwrap_or_else(|| {
             format!(
                 "Task {task_id} ({}) is implemented and ready for review (assignee: {}).",
@@ -425,21 +1305,33 @@ pub fn request_review(
                 task.assignee.as_deref().unwrap_or("unknown")
             )
         });
-        conn.execute(
-            "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body) \
-             VALUES (?, ?, ?, ?, 'review.request', ?)",
-            (
-                format!("task-{task_id}"),
-                task_id,
-                requester,
-                &reviewer,
-                &text,
-            ),
+        let thread = format!("task-{task_id}");
+        let assignment_id = latest_assign_id(conn, task_id)?;
+        let message_id = insert_message_in_tx(
+            conn,
+            &NewMessage {
+                thread_id: &thread,
+                task_id: Some(task_id),
+                from_agent: requester,
+                to_agent: &reviewer,
+                message_type: "review.request",
+                body: &text,
+                payload_json: "{}",
+                status: "pending",
+                idempotency_key: None,
+                origin,
+                assignment_id,
+            },
         )?;
-        let message_id = conn.last_insert_rowid();
-        conn.execute(
-            "UPDATE tasks SET status = 'in_review' WHERE id = ?",
-            [task_id],
+        set_task_status_in_tx(
+            conn,
+            task_id,
+            "in_review",
+            requester,
+            origin,
+            force,
+            reason,
+            TransitionAction::RequestReview,
         )?;
         log_event(
             conn,
@@ -447,13 +1339,6 @@ pub fn request_review(
             "task.review_requested",
             Some(task_id),
             &format!("reviewer {reviewer} message {message_id}"),
-        )?;
-        log_event(
-            conn,
-            requester,
-            "task.status_changed",
-            Some(task_id),
-            "in_review",
         )?;
         let outbox_id = emit_event(
             conn,
@@ -466,7 +1351,9 @@ pub fn request_review(
                 "to": "in_review",
             }),
             Some(task_id),
-            Some(&format!("task-{task_id}")),
+            Some(&thread),
+            origin,
+            assignment_id,
         )?;
         if requester == "orchestrator" {
             mark_task_seen(conn, task_id)?;
@@ -477,6 +1364,7 @@ pub fn request_review(
             message_id,
             status: "in_review".into(),
             outbox_id,
+            duplicate: false,
         })
     })
 }

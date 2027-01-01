@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{command, run_ok, scalar, scalar_i64, FakeHerdr};
+use common::{command, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
 
 struct Env {
     _temp: tempfile::TempDir,
@@ -155,6 +155,30 @@ fn interactive_lifecycle_and_auto_review() {
     );
 
     run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    run_ok(env.cmd().args([
         "agent",
         "stop",
         "--agent",
@@ -285,13 +309,25 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
     env.spawn("rev-1", "reviewer", None);
     env.watch_once(false);
 
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
     run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
     let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
     assert_eq!(result["nudged"], serde_json::json!(["rev-1"]));
     let log = std::fs::read_to_string(&env.fake.log).unwrap();
     assert!(
-        !log.lines()
-            .any(|line| { line.starts_with("pane run w1:p1 :: [orch-watch] Task") }),
+        !log.lines().any(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task")
+                && line.contains("implemented -> in_review")
+        }),
         "orchestrator was nudged about its own review request:\n{log}"
     );
 }
@@ -338,7 +374,7 @@ fn developer_status_change_still_nudges_orchestrator() {
     env.watch_once(false);
     let log = std::fs::read_to_string(&env.fake.log).unwrap();
     assert!(log.lines().any(|line| {
-        line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: open -> implemented")
+        line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: assigned -> implemented")
     }));
 }
 
@@ -475,6 +511,8 @@ fn force_assign_supersedes_and_redelivers_intentionally() {
         "--body",
         "Revised requirements",
         "--force",
+        "--reason",
+        "Requirements changed after review",
     ]));
     assert!(output.contains("sent message 2"));
     assert_eq!(
@@ -487,4 +525,546 @@ fn force_assign_supersedes_and_redelivers_intentionally() {
     );
     let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
     assert_eq!(result["nudged"], serde_json::json!(["dev-1"]));
+}
+
+#[test]
+fn outbox_metadata_and_replay_are_idempotent() {
+    let env = Env::new();
+    env.create_task("Metadata task");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    let event_id = scalar_i64(
+        &env.db,
+        "SELECT id FROM outbox WHERE event_type = 'task.status_changed' ORDER BY id DESC LIMIT 1",
+    );
+    let payload: serde_json::Value = serde_json::from_str(&scalar(
+        &env.db,
+        "SELECT payload_json FROM outbox WHERE event_type = 'task.status_changed' ORDER BY id DESC LIMIT 1",
+    ))
+    .unwrap();
+    assert_eq!(payload["actor"], "dev-1");
+    assert_eq!(payload["origin"], "cli");
+    assert_eq!(payload["schema_version"], 1);
+    assert_eq!(payload["event_id"], event_id);
+    assert_eq!(payload["from"], "assigned");
+    assert_eq!(payload["to"], "implemented");
+    assert!(payload["occurred_at"].as_str().is_some());
+    assert_eq!(payload["assignment_id"], 1);
+
+    env.watch_once(false);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let notifications = log.matches("[orch-watch] Task").count();
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.execute(
+        "UPDATE bus_state SET last_outbox_id = ? WHERE id = 1",
+        [event_id - 1],
+    )
+    .unwrap();
+    drop(conn);
+    env.watch_once(false);
+    let replayed_log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert_eq!(
+        replayed_log.matches("[orch-watch] Task").count(),
+        notifications
+    );
+}
+
+#[test]
+fn self_messages_are_not_nudged() {
+    let env = Env::new();
+    env.spawn("dev-1", "developer", None);
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "dev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "question",
+        "--body",
+        "Note to self",
+    ]));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]));
+}
+
+#[test]
+fn review_verdict_routes_to_developer_and_orchestrator() {
+    let env = Env::new();
+    env.create_task("Verdict routing");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "orchestrator",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    let nudged = result["nudged"].as_array().unwrap();
+    assert_eq!(nudged.len(), 2, "{result}");
+    assert!(nudged.contains(&serde_json::json!("dev-1")));
+    assert!(nudged.contains(&serde_json::json!("orchestrator")));
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM notification_receipts \
+             WHERE agent_id = 'orchestrator' AND message_id = \
+             (SELECT id FROM messages WHERE type = 'review.verdict' AND task_id = 1)"
+        ),
+        1
+    );
+}
+
+#[test]
+fn stop_active_task_requires_audited_force_and_releases_capacity() {
+    let env = Env::new();
+    env.create_task("Stop task");
+    env.spawn("dev-1", "developer", Some(1));
+    let error = run_err(env.cmd().args([
+        "agent",
+        "stop",
+        "--agent",
+        "dev-1",
+        "--herdr-binary",
+        env.fake.binary(),
+    ]));
+    assert!(error.contains("agent_capacity_conflict"), "{error}");
+    let error = run_err(env.cmd().args([
+        "agent",
+        "stop",
+        "--agent",
+        "dev-1",
+        "--herdr-binary",
+        env.fake.binary(),
+        "--force",
+    ]));
+    assert!(error.contains("force_reason_required"), "{error}");
+    run_ok(env.cmd().args([
+        "agent",
+        "stop",
+        "--agent",
+        "dev-1",
+        "--herdr-binary",
+        env.fake.binary(),
+        "--force",
+        "--reason",
+        "Requeue abandoned work",
+    ]));
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM tasks WHERE id = 1 AND status = 'open' AND assignee IS NULL"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM messages WHERE type = 'assign'"),
+        "done"
+    );
+    env.create_task("Next task");
+    env.spawn("dev-1", "developer", Some(2));
+    assert_eq!(
+        scalar(&env.db, "SELECT assignee FROM tasks WHERE id = 2"),
+        "dev-1"
+    );
+}
+
+#[test]
+fn reviewer_capacity_is_checked_and_auto_selection_skips_busy_reviewers() {
+    let env = Env::new();
+    env.create_task("First review");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+
+    env.create_task("Second review");
+    env.spawn("dev-2", "developer", Some(2));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "2",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-2",
+    ]));
+    let error =
+        run_err(
+            env.cmd()
+                .args(["task", "request-review", "--id", "2", "--reviewer", "rev-1"]),
+        );
+    assert!(error.contains("agent_capacity_conflict"), "{error}");
+
+    env.spawn("rev-2", "reviewer", None);
+    run_ok(env.cmd().args(["task", "request-review", "--id", "2"]));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT to_agent FROM messages WHERE type = 'review.request' AND task_id = 2"
+        ),
+        "rev-2"
+    );
+}
+
+#[test]
+fn invalid_spawn_force_fails_before_creating_a_tab() {
+    let env = Env::new();
+    env.create_task("Spawn force validation");
+    let command = |task: Option<i64>, force: bool, reason: Option<&str>| {
+        let mut cmd = env.cmd();
+        cmd.args([
+            "spawn",
+            "--agent",
+            "dev-1",
+            "--role",
+            "developer",
+            "--herdr-binary",
+            env.fake.binary(),
+            "--agents-dir",
+            env.agents.to_str().unwrap(),
+            "--prompts-dir",
+            env.prompts.to_str().unwrap(),
+        ]);
+        if let Some(task) = task {
+            cmd.arg("--task").arg(task.to_string());
+        }
+        if force {
+            cmd.arg("--force");
+        }
+        if let Some(reason) = reason {
+            cmd.arg("--reason").arg(reason);
+        }
+        cmd
+    };
+
+    let error = run_err(&mut command(Some(1), true, None));
+    assert!(error.contains("force_reason_required"), "{error}");
+    let error = run_err(&mut command(None, true, Some("No task")));
+    assert!(error.contains("force_not_supported"), "{error}");
+    assert!(!std::fs::read_to_string(&env.fake.log)
+        .unwrap()
+        .contains("tab create"));
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM workspaces WHERE agent_id = 'dev-1'"
+        ),
+        0
+    );
+
+    env.spawn("dev-1", "developer", Some(1));
+    assert!(std::fs::read_to_string(&env.fake.log)
+        .unwrap()
+        .contains("tab create"));
+}
+
+#[test]
+fn result_and_implemented_produce_one_orchestrator_wakeup() {
+    let env = Env::new();
+    env.create_task("Result notification");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "dev-1",
+        "--to",
+        "orchestrator",
+        "--type",
+        "result",
+        "--task",
+        "1",
+        "--body",
+        "Implementation complete",
+    ]));
+    env.watch_once(false);
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let task_nudges = log
+        .lines()
+        .filter(|line| {
+            line.starts_with(
+                "pane run w1:p1 :: [orch-watch] Task 1 changed: assigned -> implemented",
+            )
+        })
+        .count();
+    let inbox_nudges = log
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch]")
+                && line.contains("pending message(s)")
+        })
+        .count();
+    assert_eq!(task_nudges, 1, "{log}");
+    assert_eq!(inbox_nudges, 0, "{log}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'result' AND task_id = 1"
+        ),
+        "pending"
+    );
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM notification_receipts WHERE message_id = \
+             (SELECT id FROM messages WHERE type = 'result' AND task_id = 1)"
+        ),
+        0
+    );
+}
+
+#[test]
+fn verdict_and_review_status_produce_one_orchestrator_wakeup() {
+    let env = Env::new();
+    env.create_task("Verdict notification");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.watch_once(false);
+    let previous_log = std::fs::read_to_string(&env.fake.log).unwrap();
+
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    env.watch_once(false);
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let new_lines = &log[previous_log.len()..];
+    let verdict_nudges = new_lines
+        .lines()
+        .filter(|line| line.starts_with("pane run w1:p1 :: [orch-watch] Routed review.verdict"))
+        .count();
+    let status_nudges = new_lines
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: in_review -> done")
+        })
+        .count();
+    assert_eq!(verdict_nudges, 1, "{new_lines}");
+    assert_eq!(status_nudges, 0, "{new_lines}");
+}
+
+#[test]
+fn undelivered_verdict_falls_back_to_status_notification() {
+    let env = Env::new();
+    env.create_task("Verdict fallback");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.watch_once(false);
+    let previous_log = std::fs::read_to_string(&env.fake.log).unwrap();
+
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    let verdict_id = scalar_i64(
+        &env.db,
+        "SELECT id FROM messages WHERE type = 'review.verdict' AND task_id = 1",
+    );
+    run_ok(
+        env.cmd()
+            .args(["message", "ack", "--id", &verdict_id.to_string(), "--done"]),
+    );
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    env.watch_once(false);
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let new_lines = &log[previous_log.len()..];
+    let verdict_nudges = new_lines
+        .lines()
+        .filter(|line| line.starts_with("pane run w1:p1 :: [orch-watch] Routed review.verdict"))
+        .count();
+    let status_nudges = new_lines
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: in_review -> done")
+        })
+        .count();
+    assert_eq!(verdict_nudges, 0, "{new_lines}");
+    assert_eq!(status_nudges, 1, "{new_lines}");
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            &format!(
+                "SELECT COUNT(*) FROM notification_receipts \
+                 WHERE agent_id = 'orchestrator' AND message_id = {verdict_id}"
+            ),
+        ),
+        0
+    );
+}
+
+#[test]
+fn status_after_an_earlier_verdict_still_notifies() {
+    let env = Env::new();
+    env.create_task("Verdict delivery race");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    env.watch_once(false);
+    let previous_log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let verdict_id = scalar_i64(
+        &env.db,
+        "SELECT id FROM messages WHERE type = 'review.verdict' AND task_id = 1",
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            &format!(
+                "SELECT task_status FROM notification_receipts \
+                 WHERE agent_id = 'orchestrator' AND message_id = {verdict_id}"
+            ),
+        ),
+        "in_review"
+    );
+
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    env.watch_once(false);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let new_lines = &log[previous_log.len()..];
+    let status_nudges = new_lines
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: in_review -> done")
+        })
+        .count();
+    assert_eq!(status_nudges, 1, "{new_lines}");
 }

@@ -69,10 +69,19 @@ CREATE TABLE IF NOT EXISTS watch_state (
     last_nudge_at          TEXT
 );
 
+CREATE TABLE IF NOT EXISTS notification_receipts (
+    agent_id    TEXT NOT NULL REFERENCES agents(id),
+    message_id  INTEGER NOT NULL REFERENCES messages(id),
+    notified_at TEXT NOT NULL,
+    task_status TEXT,
+    PRIMARY KEY (agent_id, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS task_watch_state (
     task_id       INTEGER PRIMARY KEY REFERENCES tasks(id),
     last_status   TEXT NOT NULL,
     last_assignee TEXT,
+    last_event_id INTEGER NOT NULL DEFAULT 0,
     updated_at    TEXT
 );
 
@@ -198,3 +207,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_inbox ON messages (to_agent, status);
 CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages (thread_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks (status);
 CREATE INDEX IF NOT EXISTS idx_events_task ON events (task_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_one_active_assign_per_task
+ON messages (task_id)
+WHERE task_id IS NOT NULL AND type = 'assign' AND status IN ('pending', 'ack');

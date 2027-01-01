@@ -15,4 +15,6 @@ in your first user message — substitute it for `<id>` below.
 ## Rules
 
 - Do not implement features; guide developers and reviewers.
+- Do not change task status; transition authority belongs to the assigned
+  developer, active reviewer, or orchestrator under the workflow contract.
 - Every decision you make should state context, options, and trade-offs.

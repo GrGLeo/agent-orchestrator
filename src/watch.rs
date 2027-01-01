@@ -1,0 +1,547 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+use crate::bus::{bind_listener, bus_socket_path, decode_outbox_row};
+use crate::core::{request_review, ReviewResult};
+use crate::db::{connect, init_db, log_event, now, task_by_id, transaction};
+use crate::herdr::HerdrClient;
+use crate::model::Task;
+
+const TASK_EVENTS: &[&str] = &[
+    "task.created",
+    "task.status_changed",
+    "task.assignee_changed",
+];
+
+#[derive(Clone)]
+pub struct WatchOptions {
+    pub only_agent_ids: Option<Vec<String>>,
+    pub nudge_orchestrator: bool,
+    pub auto_review: bool,
+}
+
+impl Default for WatchOptions {
+    fn default() -> Self {
+        Self {
+            only_agent_ids: None,
+            nudge_orchestrator: true,
+            auto_review: false,
+        }
+    }
+}
+
+impl WatchOptions {
+    fn allows(&self, agent_id: &str) -> bool {
+        self.only_agent_ids
+            .as_ref()
+            .map(|ids| ids.iter().any(|id| id == agent_id))
+            .unwrap_or(true)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WatchResult {
+    pub nudged: Vec<String>,
+    pub offline: Vec<String>,
+    pub task_changes: Vec<Value>,
+    pub reviews_requested: Vec<ReviewResult>,
+    pub bus_events: usize,
+    pub bus_errors: Vec<Value>,
+}
+
+impl WatchResult {
+    fn has_activity(&self) -> bool {
+        !self.nudged.is_empty()
+            || !self.offline.is_empty()
+            || !self.task_changes.is_empty()
+            || !self.reviews_requested.is_empty()
+            || self.bus_events > 0
+            || !self.bus_errors.is_empty()
+    }
+}
+
+fn task_nudge_text(change: &Value) -> String {
+    let base = format!(
+        "[orch-watch] Task {} changed: {} -> {} (assignee: {}).",
+        change["task_id"],
+        change["from"].as_str().unwrap_or(""),
+        change["to"].as_str().unwrap_or(""),
+        change["assignee"].as_str().unwrap_or("unknown")
+    );
+    if let Some(review) = change.get("review") {
+        return format!(
+            "{base} Review requested from {} (message {}).",
+            review["reviewer_id"].as_str().unwrap_or(""),
+            review["message_id"]
+        );
+    }
+    if let Some(error) = change.get("review_error") {
+        return format!(
+            "{base} Auto-review failed: {}",
+            error.as_str().unwrap_or("")
+        );
+    }
+    format!(
+        "{base} Inspect with: orch task list / orch event list --task {} — then act (e.g. orch task request-review --id {}).",
+        change["task_id"], change["task_id"]
+    )
+}
+
+fn reconcile_task(
+    conn: &Connection,
+    client: &HerdrClient,
+    task: &Task,
+    orch_pane: Option<&str>,
+    options: &WatchOptions,
+) -> Result<(Option<Value>, Option<ReviewResult>)> {
+    let state = conn
+        .query_row(
+            "SELECT last_status, last_assignee FROM task_watch_state WHERE task_id = ?",
+            [task.id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+        )
+        .optional()?;
+    let Some((last_status, last_assignee)) = state else {
+        transaction(conn, || {
+            conn.execute(
+                "INSERT INTO task_watch_state (task_id, last_status, last_assignee, updated_at) \
+                 VALUES (?, ?, ?, ?)",
+                (task.id, &task.status, &task.assignee, now()),
+            )?;
+            Ok(())
+        })?;
+        return Ok((None, None));
+    };
+    if last_status == task.status && last_assignee == task.assignee {
+        return Ok((None, None));
+    }
+    let mut change = json!({
+        "task_id": task.id,
+        "from": last_status,
+        "to": task.status,
+        "assignee": task.assignee,
+    });
+    transaction(conn, || {
+        conn.execute(
+            "UPDATE task_watch_state SET last_status = ?, last_assignee = ?, updated_at = ? \
+             WHERE task_id = ?",
+            (&task.status, &task.assignee, now(), task.id),
+        )?;
+        log_event(
+            conn,
+            "watch",
+            "watch.task_changed",
+            Some(task.id),
+            &format!(
+                "{} -> {}",
+                change["from"].as_str().unwrap_or(""),
+                change["to"].as_str().unwrap_or("")
+            ),
+        )?;
+        Ok(())
+    })?;
+
+    let mut review_result = None;
+    if options.auto_review
+        && task.status == "implemented"
+        && change["from"].as_str() != Some("implemented")
+    {
+        match request_review(conn, task.id, None, "orchestrator", None) {
+            Ok(review) => {
+                change["review"] = serde_json::to_value(&review)?;
+                transaction(conn, || {
+                    conn.execute(
+                        "UPDATE task_watch_state SET last_status = 'in_review', updated_at = ? \
+                         WHERE task_id = ?",
+                        (now(), task.id),
+                    )?;
+                    Ok(())
+                })?;
+                review_result = Some(review);
+            }
+            Err(error) => {
+                change["review_error"] = json!(error.to_string());
+            }
+        }
+    }
+    if options.nudge_orchestrator {
+        if let Some(pane) = orch_pane {
+            if let Err(error) = client.pane_run(pane, &task_nudge_text(&change)) {
+                transaction(conn, || {
+                    log_event(
+                        conn,
+                        "watch",
+                        "watch.nudge_failed",
+                        Some(task.id),
+                        &error.to_string(),
+                    )?;
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok((Some(change), review_result))
+}
+
+fn process_task_changes(
+    conn: &Connection,
+    client: &HerdrClient,
+    orch_pane: Option<&str>,
+    options: &WatchOptions,
+) -> Result<(Vec<Value>, Vec<ReviewResult>)> {
+    let mut statement = conn.prepare("SELECT * FROM tasks ORDER BY id")?;
+    let tasks = statement
+        .query_map([], Task::from_row)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    let mut changes = Vec::new();
+    let mut reviews = Vec::new();
+    for task in tasks {
+        let (change, review) = reconcile_task(conn, client, &task, orch_pane, options)?;
+        if let Some(change) = change {
+            changes.push(change);
+        }
+        if let Some(review) = review {
+            reviews.push(review);
+        }
+    }
+    Ok((changes, reviews))
+}
+
+fn nudge_agent(
+    conn: &Connection,
+    client: &HerdrClient,
+    agent_id: &str,
+    pane_id: &str,
+    nudge_orchestrator: bool,
+) -> Result<bool> {
+    if agent_id == "orchestrator" && !nudge_orchestrator {
+        return Ok(false);
+    }
+    let (max_id, count) = conn.query_row(
+        "SELECT MAX(id), COUNT(*) FROM messages WHERE to_agent = ? AND status = 'pending'",
+        [agent_id],
+        |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    let Some(max_id) = max_id else {
+        return Ok(false);
+    };
+    let last_nudged = conn
+        .query_row(
+            "SELECT last_nudged_message_id FROM watch_state WHERE agent_id = ?",
+            [agent_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if max_id <= last_nudged {
+        return Ok(false);
+    }
+    let text = format!(
+        "[orch-watch] {count} pending message(s) in your orch inbox. Read them with: \
+         orch message inbox --agent {agent_id} (or MCP read_inbox), then act and ack them."
+    );
+    if let Err(error) = client.pane_run(pane_id, &text) {
+        transaction(conn, || {
+            log_event(
+                conn,
+                "watch",
+                "watch.nudge_failed",
+                None,
+                &format!("{agent_id}: {error}"),
+            )?;
+            Ok(())
+        })?;
+        return Ok(false);
+    }
+    transaction(conn, || {
+        conn.execute(
+            "INSERT INTO watch_state (agent_id, last_nudged_message_id, last_nudge_at) \
+             VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET \
+             last_nudged_message_id = excluded.last_nudged_message_id, \
+             last_nudge_at = excluded.last_nudge_at",
+            (agent_id, max_id, now()),
+        )?;
+        log_event(
+            conn,
+            "watch",
+            "watch.nudged",
+            None,
+            &format!("{agent_id} pane {pane_id} message {max_id}"),
+        )?;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+#[derive(Default)]
+struct BusOutcome {
+    processed: usize,
+    reviews: Vec<ReviewResult>,
+    errors: Vec<Value>,
+    nudged: Vec<String>,
+    task_changes: Vec<Value>,
+}
+
+fn process_outbox(
+    conn: &Connection,
+    client: &HerdrClient,
+    live_panes: &HashMap<String, String>,
+    options: &WatchOptions,
+) -> Result<BusOutcome> {
+    let mut outcome = BusOutcome::default();
+    while outcome.processed < 1000 {
+        let last_id = conn
+            .query_row(
+                "SELECT last_outbox_id FROM bus_state WHERE id = 1",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        let mut statement = conn.prepare(
+            "SELECT id, event_type, payload_json FROM outbox WHERE id > ? ORDER BY id LIMIT 200",
+        )?;
+        let rows = statement
+            .query_map([last_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(statement);
+        if rows.is_empty() {
+            break;
+        }
+        for (id, event_type, payload) in rows {
+            let handled = (|| -> Result<()> {
+                let event = decode_outbox_row(id, &event_type, &payload)?;
+                let kind = event["type"].as_str().unwrap_or("");
+                if TASK_EVENTS.contains(&kind) {
+                    if let Some(task_id) = event["task_id"].as_i64() {
+                        if let Some(task) = task_by_id(conn, task_id)? {
+                            let (change, review) = reconcile_task(
+                                conn,
+                                client,
+                                &task,
+                                live_panes.get("orchestrator").map(String::as_str),
+                                options,
+                            )?;
+                            if let Some(change) = change {
+                                outcome.task_changes.push(change);
+                            }
+                            if let Some(review) = review {
+                                outcome.reviews.push(review);
+                            }
+                        }
+                    }
+                } else if kind == "message.created" {
+                    let data = &event["data"];
+                    let status = data["status"].as_str().unwrap_or("pending");
+                    let target = data["to"].as_str().unwrap_or("");
+                    if status == "pending" && options.allows(target) && !target.is_empty() {
+                        if let Some(pane) = live_panes.get(target) {
+                            if nudge_agent(conn, client, target, pane, options.nudge_orchestrator)?
+                            {
+                                outcome.nudged.push(target.to_string());
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Err(error) = handled {
+                outcome
+                    .errors
+                    .push(json!({"id": id, "error": error.to_string()}));
+                transaction(conn, || {
+                    log_event(
+                        conn,
+                        "watch",
+                        "bus.event_failed",
+                        None,
+                        &format!("outbox {id}: {error}"),
+                    )?;
+                    Ok(())
+                })?;
+            }
+            transaction(conn, || {
+                conn.execute(
+                    "INSERT INTO bus_state (id, last_outbox_id) VALUES (1, ?) \
+                     ON CONFLICT(id) DO UPDATE SET last_outbox_id = excluded.last_outbox_id",
+                    [id],
+                )?;
+                Ok(())
+            })?;
+            outcome.processed += 1;
+            if outcome.processed >= 1000 {
+                break;
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+pub fn watch_tick(
+    db_path: &Path,
+    client: &HerdrClient,
+    options: &WatchOptions,
+) -> Result<WatchResult> {
+    init_db(db_path)?;
+    let conn = connect(db_path)?;
+    let mut statement = conn.prepare(
+        "SELECT a.id, w.pane_id FROM agents a JOIN workspaces w ON w.agent_id = a.id ORDER BY a.id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+
+    let mut offline = Vec::new();
+    let mut live_panes = HashMap::new();
+    for (agent_id, pane_id) in &rows {
+        if !options.allows(agent_id) {
+            continue;
+        }
+        if client.pane_get(pane_id).is_err() {
+            transaction(&conn, || {
+                conn.execute(
+                    "UPDATE agents SET status = 'offline' WHERE id = ?",
+                    [agent_id],
+                )?;
+                log_event(
+                    &conn,
+                    "watch",
+                    "watch.offline",
+                    None,
+                    &format!("{agent_id} pane {pane_id} not found"),
+                )?;
+                Ok(())
+            })?;
+            offline.push(agent_id.clone());
+            continue;
+        }
+        transaction(&conn, || {
+            conn.execute(
+                "UPDATE agents SET last_heartbeat = ?, status = CASE \
+                 WHEN status = 'offline' THEN 'idle' ELSE status END WHERE id = ?",
+                (now(), agent_id),
+            )?;
+            Ok(())
+        })?;
+        live_panes.insert(agent_id.clone(), pane_id.clone());
+    }
+
+    let bus = process_outbox(&conn, client, &live_panes, options)?;
+    let orch_pane = live_panes.get("orchestrator").map(String::as_str);
+    let (fallback_changes, fallback_reviews) =
+        process_task_changes(&conn, client, orch_pane, options)?;
+    let mut fallback_nudged = Vec::new();
+    for (agent_id, pane_id) in &rows {
+        if !live_panes.contains_key(agent_id) {
+            continue;
+        }
+        if nudge_agent(&conn, client, agent_id, pane_id, options.nudge_orchestrator)? {
+            fallback_nudged.push(agent_id.clone());
+        }
+    }
+    let mut nudged = bus.nudged;
+    for agent in fallback_nudged {
+        if !nudged.contains(&agent) {
+            nudged.push(agent);
+        }
+    }
+    let mut task_changes = bus.task_changes;
+    task_changes.extend(fallback_changes);
+    let mut reviews = bus.reviews;
+    reviews.extend(fallback_reviews);
+    Ok(WatchResult {
+        nudged,
+        offline,
+        task_changes,
+        reviews_requested: reviews,
+        bus_events: bus.processed,
+        bus_errors: bus.errors,
+    })
+}
+
+struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_watch(
+    db_path: &Path,
+    interval: f64,
+    once: bool,
+    herdr_binary: &str,
+    options: &WatchOptions,
+    bus_sock: Option<&Path>,
+    use_bus: bool,
+) -> Result<WatchResult> {
+    let client = HerdrClient::new(herdr_binary);
+    let mut receiver = None;
+    let mut _guard = None;
+    #[cfg(unix)]
+    if use_bus && !once {
+        let path = bus_socket_path(db_path, bus_sock);
+        let listener = bind_listener(&path)?;
+        let (sender, rx) = mpsc::channel();
+        receiver = Some(rx);
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                for line in BufReader::new(stream).lines() {
+                    let Ok(line) = line else { break };
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    match serde_json::from_str::<Value>(&line) {
+                        Ok(_) => {
+                            if sender.send(()).is_err() {
+                                return;
+                            }
+                        }
+                        Err(error) => eprintln!("bus warning: invalid wakeup JSON: {error}"),
+                    }
+                }
+            }
+        });
+        _guard = Some(SocketGuard(path));
+    }
+    loop {
+        let result = watch_tick(db_path, &client, options)?;
+        if once {
+            return Ok(result);
+        }
+        if result.has_activity() {
+            println!("{}", serde_json::to_string(&result)?);
+        }
+        let timeout = Duration::from_secs_f64(interval.max(0.05));
+        if let Some(rx) = &receiver {
+            match rx.recv_timeout(timeout) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(timeout),
+            }
+        } else {
+            thread::sleep(timeout);
+        }
+    }
+}

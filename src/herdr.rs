@@ -28,6 +28,10 @@ impl HerdrClient {
         }
     }
 
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+
     fn call(&self, args: &[String], allow_empty: bool) -> Result<Value> {
         let output = Command::new(&self.binary)
             .args(args)

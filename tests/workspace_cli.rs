@@ -347,6 +347,22 @@ fn cleanup_is_explicit_and_preserves_dirty_worktrees() {
         run_err(command(&env.db).args(["worktree", "cleanup", "--task", "1", "--actor", "dev-1"]));
     assert!(error.contains("role_forbidden"), "{error}");
 
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.execute(
+        "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd) \
+         VALUES ('dev-1', 'w1', 'w1:t2', 'w1:p2', ?)",
+        [worktree.to_str().unwrap()],
+    )
+    .unwrap();
+    drop(conn);
+    let error = run_err(command(&env.db).args(["worktree", "cleanup", "--task", "1"]));
+    assert!(error.contains("cleanup_agent_active"), "{error}");
+    assert!(worktree.exists());
+    let conn = rusqlite::Connection::open(&env.db).unwrap();
+    conn.execute("DELETE FROM workspaces WHERE agent_id = 'dev-1'", [])
+        .unwrap();
+    drop(conn);
+
     std::fs::write(worktree.join("untracked.txt"), "preserve me\n").unwrap();
     let error = run_err(command(&env.db).args(["worktree", "cleanup", "--task", "1"]));
     assert!(error.contains("workspace_dirty"), "{error}");

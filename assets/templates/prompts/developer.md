@@ -46,5 +46,6 @@ in your first user message — substitute it for `<id>` below.
 - Never mark your own work `done`; only a reviewer can approve it.
 - Transition rules are strict, and developers cannot use `--force`.
 - Never edit the orch database directly; use the CLI.
-- When you have no active task, report that you are idle so the
-  orchestrator can close your tab and respawn you later if needed.
+- This is a task-scoped process. When your task is done, report idle and wait
+  for the orchestrator to close the tab. Do not start another task in the same
+  process; later work uses a fresh spawn. Your Git worktree is retained.

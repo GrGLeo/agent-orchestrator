@@ -128,12 +128,12 @@ When you see one:
 
 ## Agent lifecycle
 
-- When a task is fully done, its capacity is released. Close idle tabs with
-  MCP `stop_agent(agent_id)` or `orch agent stop --agent ID`; the id stays
-  registered.
-- Respawn the same id when new work arrives:
-  `orch spawn --agent dev-1 --role developer --task N` (or MCP
-  `spawn_agent`) — it revives in a fresh tab.
+- Task agents are short-lived. After `done`, the watcher delivers final
+  notifications and automatically closes the developer/reviewer tabs whose
+  current directory matches that task worktree. Do not stop those tabs again.
+- Prefer a fresh agent ID for each new task. If reusing an ID, `orch spawn`
+  validates capacity and replaces the previous tab; a new task still receives a
+  new worktree, while respawning the same task reuses its recorded worktree.
 - Stopping an agent with active work requires `--force` and `--reason`.
   Assigned work is requeued; an active review returns to `implemented`.
   Stopping an agent never deletes its task worktree.

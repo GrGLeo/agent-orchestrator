@@ -124,10 +124,11 @@ candidate. Use `orch worktree list` to inspect paths, branches, states, and
 commits.
 
 Worktrees survive stop, requeue, reassignment, and `done`. Only an explicit
-`orch worktree cleanup --task N` removes an approved clean worktree. Dirty
-worktrees and commits not contained in another local branch are preserved.
-Cleanup retains the branch and audit metadata; branch deletion is separate.
-The orchestrator never pushes, creates forks or PRs/MRs, or merges.
+`orch worktree cleanup --task N` removes an approved clean worktree, and cleanup
+refuses while any agent tab still uses that directory. Dirty worktrees and
+commits not contained in another local branch are preserved. Cleanup retains
+the branch and audit metadata; branch deletion is separate. The orchestrator
+never pushes, creates forks or PRs/MRs, or merges.
 
 Reviewers must post a `review.verdict` before approval or returning work:
 
@@ -145,12 +146,19 @@ review-entry, and one-task capacity invariants cannot be bypassed. A normal
 ## Interactive agent lifecycle
 
 - `orch agent list` shows agents, statuses, and current tabs.
-- `orch agent stop --agent dev-1` closes the tab and marks the agent stopped.
-  Active tasks require `--force` and `--reason`; assigned work is requeued and
-  active reviews return to `implemented`. Done work releases capacity.
-- `orch spawn --agent dev-1 --role developer --task N` revives the same ID in
-  a fresh tab and reuses the task's recorded worktree. Stopping a tab never
-  deletes that worktree.
+- Task agents are short-lived. After `done`, the watcher delivers final
+  notifications and automatically closes developer/reviewer tabs whose current
+  canonical directory matches the completed task worktree. It reports the
+  retired IDs in `stopped_agents` and any failures in `lifecycle_errors`.
+- Prefer a fresh agent ID for each new task. Reusing an ID is supported:
+  `orch spawn --agent dev-1 --role developer --task N` validates capacity and
+  replaces the previous tab. Respawning the same task reuses its worktree; a
+  new task receives a different worktree. Tab replacement never deletes Git
+  state.
+- `orch agent stop --agent dev-1` remains available for manual lifecycle
+  control. Active tasks require `--force` and `--reason`; assigned work is
+  requeued and active reviews return to `implemented`. Done work releases
+  capacity.
 - Spawned tickets are delivered once in the launch prompt. Their assign
   message is stored as `ack`, preventing duplicate inbox/watcher notifications.
 - Task-scoped reviewer spawns use the same coalescing: the review request is
@@ -199,6 +207,9 @@ The watcher:
 3. Uses event IDs and shared watch state to deduplicate replay, live events,
    and fallback polling.
 4. Nudges live herdr panes and optionally routes `implemented` tasks to review.
+5. After notifications, retires developer/reviewer tabs for `done` tasks whose
+   current canonical directory matches the task worktree. Git branches and
+   worktrees are retained, and a respawned tab for another task is not stopped.
 
 Envelopes include `schema_version`, `event_id`, `actor`, `origin`,
 `occurred_at`, stable task/message/assignment IDs, and transition from/to
@@ -228,7 +239,9 @@ orch watch --once
 ```
 
 The socket transport is Unix-only (Linux/macOS). Event payloads reference task,
-message, and agent IDs rather than pane IDs, so stop/respawn remains safe.
+message, and agent IDs rather than pane IDs. Done cleanup additionally compares
+canonical working directories before closing a tab, preventing an old task's
+cleanup from stopping a respawned tab for a different task.
 
 ## Headless workers
 

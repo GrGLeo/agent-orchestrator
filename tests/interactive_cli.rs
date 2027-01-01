@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{command, init_git_repo, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
+use common::{command, git, init_git_repo, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
 
 struct Env {
     _temp: tempfile::TempDir,
@@ -209,6 +209,186 @@ fn interactive_lifecycle_and_auto_review() {
         ),
         "w1:t3"
     );
+}
+
+#[test]
+fn done_agents_stop_after_notifications_and_keep_their_worktree() {
+    let env = Env::new();
+    env.create_task("Short lived agents");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.spawn("rev-1", "reviewer", Some(1));
+    let worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+    let branch = scalar(
+        &env.db,
+        "SELECT branch FROM task_workspaces WHERE task_id = 1",
+    );
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    let nudged = result["nudged"].as_array().unwrap();
+    assert!(nudged.contains(&serde_json::json!("dev-1")), "{result}");
+    assert!(
+        nudged.contains(&serde_json::json!("orchestrator")),
+        "{result}"
+    );
+    let stopped = result["stopped_agents"].as_array().unwrap();
+    assert!(stopped.contains(&serde_json::json!("dev-1")), "{result}");
+    assert!(stopped.contains(&serde_json::json!("rev-1")), "{result}");
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM workspaces WHERE agent_id IN ('dev-1', 'rev-1')"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM agents WHERE id IN ('dev-1', 'rev-1') AND status = 'stopped'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT state FROM task_workspaces WHERE task_id = 1"
+        ),
+        "done"
+    );
+    assert!(std::path::Path::new(&worktree).is_dir());
+    git(
+        &env.project,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    );
+    run_ok(env.cmd().args(["worktree", "cleanup", "--task", "1"]));
+    assert!(!std::path::Path::new(&worktree).exists());
+}
+
+#[test]
+fn respawn_replaces_the_old_tab_and_done_cleanup_skips_the_new_task() {
+    let env = Env::new();
+    env.create_task("First short task");
+    env.spawn("dev-1", "developer", Some(1));
+    env.register("rev-1", "reviewer");
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    let old_tab = scalar(
+        &env.db,
+        "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'",
+    );
+    let old_worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+
+    env.create_task("Second short task");
+    env.spawn("dev-1", "developer", Some(2));
+    let new_tab = scalar(
+        &env.db,
+        "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'",
+    );
+    let new_worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 2",
+    );
+    assert_ne!(old_tab, new_tab);
+    assert_ne!(old_worktree, new_worktree);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(log.contains(&format!("tab close {old_tab}")), "{log}");
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    let stopped = result["stopped_agents"].as_array().unwrap();
+    assert!(!stopped.contains(&serde_json::json!("dev-1")), "{result}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'"
+        ),
+        new_tab
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT cwd FROM workspaces WHERE agent_id = 'dev-1'"
+        ),
+        new_worktree
+    );
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM agents WHERE id = 'dev-1'"),
+        "idle"
+    );
+    assert!(std::path::Path::new(&old_worktree).is_dir());
+    assert!(std::path::Path::new(&new_worktree).is_dir());
 }
 
 #[test]

@@ -42,5 +42,6 @@ in your first user message — substitute it for `<id>` below.
 - Reviewers cannot use `--force`; exceptional transitions belong to the
   orchestrator and require a recorded reason.
 - Escalate design disagreements to the architect with `--type escalate`.
-- When you have no pending review, report that you are idle so the
-  orchestrator can close your tab and respawn you later if needed.
+- This is a task-scoped process. After your verdict and the task reaching
+  `done`, report idle and wait for the orchestrator to close the tab. Do not
+  start another review in the same process; later work uses a fresh spawn.

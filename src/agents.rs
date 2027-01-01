@@ -7,9 +7,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::core::{
-    active_task_ids_for_agent, assign_task_in_tx, create_task, mark_task_seen,
-    request_review_with_delivery, requeue_task_in_tx, set_task_status_in_tx, AssignRequest,
-    AssignmentDelivery, ReviewDelivery, ReviewResult,
+    active_task_ids_for_agent, assign_task_in_tx, create_task, ensure_agent_capacity,
+    mark_task_seen, request_review_with_delivery, requeue_task_in_tx, set_task_status_in_tx,
+    AssignRequest, AssignmentDelivery, ReviewDelivery, ReviewResult,
 };
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
@@ -603,6 +603,7 @@ pub fn spawn_agent(
             )?);
         }
     }
+    ensure_agent_capacity(&conn, agent_id, task_id.unwrap_or(0), "orchestrator")?;
     if task_id.is_some() && cwd.is_some() {
         bail!("--cwd cannot override a task worktree; use --worktree-root before assignment");
     }
@@ -650,6 +651,20 @@ pub fn spawn_agent(
         .map(PathBuf::from)
         .or_else(|| cwd.map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from(&orch_workspace.cwd));
+    if let Some(previous) = workspace_by_agent(&conn, agent_id)? {
+        client.tab_close(&previous.tab_id)?;
+        transaction(&conn, || {
+            conn.execute("DELETE FROM workspaces WHERE agent_id = ?", [agent_id])?;
+            log_event(
+                &conn,
+                "orchestrator",
+                "agent.tab_replaced",
+                task_id,
+                &format!("agent {agent_id} previous tab {} closed", previous.tab_id),
+            )?;
+            Ok(())
+        })?;
+    }
     let tab = client.tab_create(
         &orch_workspace.workspace_id,
         Some(&pane_cwd.to_string_lossy()),

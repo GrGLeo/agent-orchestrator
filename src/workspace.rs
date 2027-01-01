@@ -579,6 +579,30 @@ pub fn cleanup_task_workspace(
         ));
     }
     let workspace = require_task_workspace(conn, task_id, actor)?;
+    let mut statement = conn.prepare("SELECT agent_id, cwd FROM workspaces")?;
+    let agent_workspaces = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for (agent_id, cwd) in agent_workspaces {
+        if let (Ok(actual), Ok(expected)) = (
+            fs::canonicalize(&cwd),
+            fs::canonicalize(&workspace.worktree_path),
+        ) {
+            if actual == expected {
+                return Err(error(
+                    "cleanup_agent_active",
+                    format!(
+                        "agent '{agent_id}' still has a tab in this worktree; stop the task agent before cleanup"
+                    ),
+                    actor,
+                    Some(task_id),
+                ));
+            }
+        }
+    }
     let head = clean_head(&workspace, actor)?;
     let primary = primary_checkout(conn, actor)?;
     if worktree_root.is_some() {

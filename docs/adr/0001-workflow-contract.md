@@ -25,18 +25,20 @@ before adding GitLab automation or more agent roles.
 
 ## Decision
 
-Establish a **deterministic workflow contract enforced by Rust and SQLite**.
-The contract owns assignment, task transitions, review entry, actor authority,
-and notification recipients. CLI, MCP, workers, and the watcher must all use
-the same contract; prompts may guide an agent's behavior but cannot override
-the contract.
+Establish a **deterministic workflow contract owned by Rust and SQLite**. The
+contract owns assignment, task transitions, review entry, actor authority, and
+notification recipients. CLI, MCP, workers, and the watcher must all use the
+same contract; prompts may guide an agent's behavior but cannot override
+ratified rules. D1 below records whether the remaining transition and role
+rules are strictly enforced or advisory.
 
 Delivery remains **at-least-once**. Consumers must be idempotent, and duplicate
 active work must be suppressed by stable identities and transactional state.
 We will not claim exactly-once delivery.
 
-In parallel with the contract, add real herdr + vibe 3.2.10 integration tests
-using a fake model provider. These tests are a P0 requirement, not a follow-up.
+Automated real-herdr/vibe compatibility tests are excluded from this milestone.
+The user will validate vibe manually; deterministic contract tests and the
+existing fake-herdr suite remain part of the implementation's verification.
 
 ## Milestone scope
 
@@ -48,7 +50,7 @@ using a fake model provider. These tests are a P0 requirement, not a follow-up.
 - A ratified transition table, review-entry rule, and role authority.
 - Origin-aware, recipient-only notifications with no orchestrator self-nudges.
 - Structured contract errors and additive event metadata for auditability.
-- Unit/property tests plus real herdr/vibe scenarios with a fake model provider.
+- Unit/property tests plus existing fake-herdr regression scenarios.
 
 ### P1: operability and hardening
 
@@ -62,13 +64,19 @@ using a fake model provider. These tests are a P0 requirement, not a follow-up.
 - `glab` issue synchronization, MR creation, and review-comment automation.
 - New agent roles or a general-purpose distributed workflow engine.
 - PostgreSQL, an external broker, or another big-bang rewrite.
-- Paid model/API calls in the test suite.
+- An automated real-herdr/vibe harness; vibe compatibility is validated
+  manually by the user instead.
 
 ## Contract invariants
 
 ### 1. Assignment has one unambiguous owner
 
 - A task has at most one current assignee.
+- An agent may hold at most one active task across all roles. Assignment and
+  spawn must check this capacity transactionally.
+- Capacity is checked across non-`done` tasks currently assigned to the agent
+  and across its `pending`/`ack` assign messages. `blocked` and `in_review`
+  tasks still consume capacity; done, requeued, or superseded work releases it.
 - At most one `pending` or `ack` assign message may be active for a given task
   and agent.
 - Reassignment must explicitly supersede the previous assignee's active
@@ -82,9 +90,9 @@ using a fake model provider. These tests are a P0 requirement, not a follow-up.
 - Repeating an assignment or status command must not create another active
   notification for work already represented in the database.
 
-Agent capacity—whether one agent may hold several active tasks—is an open
-decision below. Whatever capacity is chosen, stop and reassignment operations
-must account for every active assignment.
+Stop, reassignment, and requeue operations must release or transfer capacity
+explicitly; they must not leave stale active assignments that block the agent's
+next task.
 
 ### 2. Task status has explicit semantics and legal transitions
 
@@ -105,7 +113,7 @@ The proposed normal-transition table is:
 
 | Current state | Normal next states |
 | --- | --- |
-| `open` | `assigned`, `in_progress`, `implemented`, `blocked` |
+| `open` | `assigned`, `in_progress`, `blocked` |
 | `assigned` | `in_progress`, `implemented`, `open`, `blocked` |
 | `in_progress` | `implemented`, `open`, `blocked` |
 | `implemented` | `in_review`, `in_progress`, `blocked` |
@@ -113,10 +121,10 @@ The proposed normal-transition table is:
 | `done` | terminal unless explicitly reopened with `--force` |
 | `blocked` | `open`, `assigned`, `in_progress` |
 
-`open -> implemented` is retained as an explicit exception for work completed
-outside the normal assignment path. Whether to retain it is part of the strict-
-transition decision below. Repeating the current status should be an idempotent
-no-op rather than a new workflow event.
+`open -> implemented` is not allowed. Work must first enter `assigned` or
+`in_progress`; this rule is ratified and is not an exceptional-transition
+candidate. Repeating the current status should be an idempotent no-op rather
+than a new workflow event.
 
 Role authority is part of the transition, not just the target state:
 
@@ -133,14 +141,14 @@ Role authority is part of the transition, not just the target state:
 
 ### 3. Review entry is deliberate and idempotent
 
-The recommended rule is that `request_review` requires `implemented`. A second
-request for the same task and reviewer while already `in_review` returns the
-existing active request instead of notifying the reviewer again. Changing
-reviewer or deliberately requesting another review requires explicit
-supersession.
+`request_review` requires `implemented`. A second request for the same task and
+reviewer while already `in_review` returns the existing active request instead
+of notifying the reviewer again. Changing reviewer or deliberately requesting
+another review requires explicit supersession.
 
-This is a compatibility change: the current implementation accepts review
-requests from `open` and other states. It must be ratified before enforcement.
+This is a ratified compatibility change: the current implementation accepts
+review requests from `open` and other states. Existing callers must move the
+task through the allowed implementation path before requesting review.
 
 ### 4. Notifications derive from origin and recipient rules
 
@@ -201,18 +209,15 @@ delivery without repeating the work or emitting another logical notification.
 - Regression scenarios for manual-before-spawn, manual-after-spawn, forced
   reassignment, duplicate watcher delivery, lease replay, and stop/respawn.
 
-### Real integration harness
+### Manual vibe validation — outside this milestone
 
-- Run real herdr and vibe 3.2.10 in pseudo-terminals with a fake model provider.
-- Reproduce prompt queuing, inbox-plus-launch-prompt delivery, approval-policy
-  behavior, and agent description/prompt loading.
-- Make no paid model/API calls; fake provider responses must be deterministic.
-- Run the harness in CI alongside formatting, clippy, unit tests, and existing
-  SQLite/MCP/socket integration tests.
+Automated real-herdr/vibe testing is intentionally excluded because of its
+current implementation difficulty. The user will manually validate prompt
+queuing, inbox-plus-launch-prompt delivery, approval-policy behavior, and agent
+description/prompt loading. This is not a CI or merge gate for this milestone.
 
-The supported vibe version matrix is an open decision below. Fake-herdr tests
-remain useful for fast feedback but are not sufficient evidence of vibe
-compatibility.
+Fake-herdr tests remain useful for fast regression feedback but are not
+represented as evidence of real vibe compatibility.
 
 ## Rollout
 
@@ -221,53 +226,45 @@ compatibility.
 2. Introduce the shared contract without changing unrelated CLI behavior.
 3. Enforce assignment and notification invariants first, preserving the recent
    duplicate-delivery and self-notification fixes.
-4. Ratify and enforce the transition/review table with structured errors and an
-   explicit force path.
-5. Add the real herdr/vibe fake-model harness and run it in CI.
-6. Update prompts and user documentation to describe the enforced contract.
-7. Move to P1 observability and lifecycle hardening, then reconsider `glab`.
+4. Enforce the ratified transition/review rules with structured errors and the
+   explicitly chosen force policy.
+5. Update prompts and user documentation to describe the enforced contract.
+6. Move to P1 observability and lifecycle hardening, then reconsider `glab`.
 
 Each step should be independently reviewable; this is not a rewrite milestone.
 
-## Open decisions for ratification
+## Ratified decisions
+
+- **R1:** `open -> implemented` is forbidden; work must first be `assigned` or
+  `in_progress`.
+- **R2:** `request_review` requires `implemented`, and duplicate active review
+  requests for the same task/reviewer are suppressed.
+- **R3:** an agent may hold only one active task. Reassignment supersedes the
+  previous assignee's active assignment and releases capacity explicitly.
+- **R4:** automated real-herdr/vibe testing is outside this milestone. The user
+  will perform vibe compatibility testing manually.
+
+## Remaining open decision
 
 ### D1: Strict transitions and role authority
 
-**Recommendation:** adopt the table and role rules above, with `--force` plus a
-recorded reason for exceptional transitions. The alternative is an advisory
-table that warns but still permits every transition, which would be easier to
-adopt but would not prevent invalid workflow states.
+**Recommendation:** adopt the rest of the table and role rules above strictly,
+with `--force` plus a recorded reason for exceptional transitions. The
+alternative is an advisory table that warns but still permits those transitions,
+which would be easier to adopt but would not prevent invalid workflow states.
 
-This decision includes whether `open -> implemented` remains allowed.
-
-### D2: Review entry
-
-**Recommendation:** require `implemented` for `request_review` and suppress a
-duplicate active request for the same task/reviewer. Current callers that
-request review directly from `open` would need to mark the task `implemented`
-first or use an explicit exception.
-
-### D3: Agent capacity and reassignment
-
-Decide whether an agent may hold multiple active tasks or exactly one. Also
-ratify that reassignment supersedes the previous assignee's active assignment.
-The recommendation is to enforce one current owner per task now, while leaving
-per-agent capacity explicit rather than hiding it in prompts.
-
-### D4: Supported vibe versions
-
-**Recommendation:** test vibe 3.2.10 and the previous supported version, then
-deprecate older versions deliberately. Support only 3.2.10+ if legacy approval
-and agent-schema compatibility is no longer required.
+R1 and R2 are already ratified and are not reopened by this decision. D1 covers
+the remaining transitions and role-authority rules only.
 
 ## Success criteria
 
 - The duplicate-ticket scenarios fail before the contract and pass after it.
 - No scenario produces an orchestrator self-nudge or sender self-nudge.
-- No test execution leaves two active owners for one task.
+- No test execution leaves two active owners for one task or two active tasks
+  for one agent.
+- `open -> implemented` and review requests from states other than `implemented`
+  are rejected with stable structured errors across CLI and MCP.
 - `done` is reachable only through the ratified approval path, unless forced.
-- Invalid transitions return stable structured errors across CLI and MCP.
-- Real vibe 3.2.10 scenarios run deterministically in CI without paid API calls.
 - Existing local databases migrate additively and remain usable.
 
 ## Alternatives considered
@@ -280,8 +277,9 @@ and agent-schema compatibility is no longer required.
   idempotent consumers and explicit deduplication.
 - **Another big-bang rewrite:** rejected. Apply the contract incrementally with
   characterization tests and reviewable steps.
-- **Fake herdr/vibe tests only:** rejected as sufficient verification. They
-  missed real vibe prompt-queue and approval-policy behavior.
+- **Automated real-vibe harness in this milestone:** deferred at the user's
+  request because of current implementation difficulty. Manual validation will
+  be used instead; fake-herdr tests retain their existing regression role.
 
 ## References
 

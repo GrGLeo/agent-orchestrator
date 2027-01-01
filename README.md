@@ -190,8 +190,9 @@ No Python installation is needed after switching to the Rust binary.
 
 - [ADR-0001: A deterministic workflow contract](docs/adr/0001-workflow-contract.md)
   (proposed) defines the next milestone: enforceable assignment, transition,
-  review, and notification rules, verified with real herdr/vibe integration
-  tests before GitLab automation.
+  review, and notification rules with deterministic contract tests before
+  GitLab automation. Real vibe validation remains manual and outside the
+  milestone.
 
 ## Development
 

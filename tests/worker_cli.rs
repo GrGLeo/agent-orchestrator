@@ -5,7 +5,9 @@ mod common;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use common::{command, run_ok, scalar, scalar_i64, FakeHerdr};
+use common::{
+    command, init_git_repo, register_primary_workspace, run_ok, scalar, scalar_i64, FakeHerdr,
+};
 
 fn executable(path: &Path, content: &str) {
     std::fs::write(path, content).unwrap();
@@ -19,6 +21,8 @@ fn setup(db: &Path, project: &Path) {
     for (id, role) in [("orchestrator", "orchestrator"), ("dev-1", "developer")] {
         run_ok(command(db).args(["agent", "register", "--id", id, "--role", role]));
     }
+    init_git_repo(project);
+    register_primary_workspace(db, project);
     run_ok(command(db).args([
         "task",
         "create",
@@ -80,7 +84,16 @@ fn worker_marks_implemented_and_records_result() {
         "orchestrator"
     );
     assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM artifacts"), 1);
-    assert!(project.join(".orch/task-1-message-1.log").exists());
+    let worktree = scalar(
+        &db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+    let log = Path::new(&worktree)
+        .parent()
+        .unwrap()
+        .join("task-1-logs/task-1-message-1.log");
+    assert!(log.exists());
+    assert!(!project.join(".orch/task-1-message-1.log").exists());
 }
 
 #[test]

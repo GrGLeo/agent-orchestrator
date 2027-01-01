@@ -127,6 +127,18 @@ fn dedup_active_assignments(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn ensure_task_base_commit_override_column(conn: &Connection) -> Result<()> {
+    let present = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'base_commit_override'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if present == 0 {
+        conn.execute("ALTER TABLE tasks ADD COLUMN base_commit_override TEXT", [])?;
+    }
+    Ok(())
+}
+
 fn ensure_watch_event_column(conn: &Connection) -> Result<()> {
     let present = conn.query_row(
         "SELECT COUNT(*) FROM pragma_table_info('task_watch_state') WHERE name = 'last_event_id'",
@@ -164,6 +176,7 @@ pub fn init_db(path: &Path) -> Result<()> {
     }
     dedup_active_assignments(&conn)?;
     conn.execute_batch(SCHEMA)?;
+    ensure_task_base_commit_override_column(&conn)?;
     ensure_watch_event_column(&conn)?;
     ensure_receipt_status_column(&conn)?;
     Ok(())

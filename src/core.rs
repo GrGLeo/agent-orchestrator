@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use anyhow::{bail, Result};
 use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
@@ -7,10 +9,11 @@ use crate::bus::{annotate_last_outbox, emit_event};
 use crate::db::{
     agent_by_id, log_event, now, now_plus, require_agent, task_by_id, transaction_immediate,
 };
-use crate::model::{Event, Message, Task};
+use crate::model::{Event, Message, ReviewCandidate, Task, TaskWorkspace};
 use crate::workflow::{
     self, ContractError, TransitionAction, TransitionContext, TransitionDecision,
 };
+use crate::workspace;
 
 pub const MESSAGE_TYPES: &[&str] = &[
     "assign",
@@ -170,6 +173,7 @@ pub fn create_task(
     title: &str,
     spec: &str,
     gitlab_issue: Option<&str>,
+    base_commit_override: Option<&str>,
     actor: &str,
     origin: &str,
 ) -> Result<i64> {
@@ -186,8 +190,9 @@ pub fn create_task(
             ));
         }
         conn.execute(
-            "INSERT INTO tasks (gitlab_issue, title, spec) VALUES (?, ?, ?)",
-            (gitlab_issue, title, spec),
+            "INSERT INTO tasks (gitlab_issue, title, spec, base_commit_override) \
+             VALUES (?, ?, ?, ?)",
+            (gitlab_issue, title, spec, base_commit_override),
         )?;
         let task_id = conn.last_insert_rowid();
         annotate_last_outbox(conn, actor, origin, None)?;
@@ -244,6 +249,83 @@ fn reviewer_verdict(conn: &Connection, task_id: i64, reviewer: &str) -> Result<O
         .optional()?)
 }
 
+fn active_review_candidate(
+    conn: &Connection,
+    task_id: i64,
+    reviewer: Option<&str>,
+    actor: &str,
+) -> Result<ReviewCandidate> {
+    let mut sql = "SELECT c.* FROM review_candidates c \
+         JOIN messages m ON m.id = c.review_message_id \
+         WHERE c.task_id = ? AND c.state = 'in_review'"
+        .to_string();
+    if reviewer.is_some() {
+        sql.push_str(" AND m.to_agent = ?");
+    }
+    sql.push_str(" ORDER BY c.review_message_id DESC LIMIT 1");
+    let mut statement = conn.prepare(&sql)?;
+    let candidate = if let Some(reviewer) = reviewer {
+        statement
+            .query_row((task_id, reviewer), ReviewCandidate::from_row)
+            .optional()?
+    } else {
+        statement
+            .query_row([task_id], ReviewCandidate::from_row)
+            .optional()?
+    };
+    candidate.ok_or_else(|| {
+        contract_error(
+            "review_candidate_required",
+            format!("task {task_id} has no active immutable review candidate"),
+            actor,
+            Some(task_id),
+            Some("in_review"),
+            Some("done"),
+        )
+    })
+}
+
+fn verify_review_candidate(
+    conn: &Connection,
+    task_id: i64,
+    reviewer: Option<&str>,
+    actor: &str,
+) -> Result<ReviewCandidate> {
+    let candidate = active_review_candidate(conn, task_id, reviewer, actor)?;
+    let workspace = workspace::verify_head(conn, task_id, &candidate.head_commit, actor)?;
+    if workspace.base_commit != candidate.base_commit {
+        return Err(contract_error(
+            "review_candidate_changed",
+            "task worktree base no longer matches the review candidate",
+            actor,
+            Some(task_id),
+            Some("in_review"),
+            Some("done"),
+        ));
+    }
+    if let Some(reviewer) = reviewer {
+        if !workspace::reviewer_workspace_matches(conn, reviewer, &workspace)? {
+            return Err(contract_error(
+                "reviewer_workspace_mismatch",
+                format!("reviewer '{reviewer}' is no longer in the task worktree"),
+                actor,
+                Some(task_id),
+                Some("in_review"),
+                Some("done"),
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+fn set_review_candidate_state(conn: &Connection, message_id: i64, state: &str) -> Result<()> {
+    conn.execute(
+        "UPDATE review_candidates SET state = ? WHERE review_message_id = ?",
+        (state, message_id),
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn record_forced_transition(
     conn: &Connection,
@@ -297,10 +379,14 @@ pub(crate) fn set_task_status_in_tx(
         .as_ref()
         .map(|message| message.to_agent == actor)
         .unwrap_or(false);
+    let review_request_id = review_request.as_ref().map(|message| message.id);
     let verdict = if role == "reviewer" {
         reviewer_verdict(conn, task_id, actor)?.filter(|message| {
-            message.to_agent == "orchestrator"
-                || Some(message.to_agent.as_str()) == task.assignee.as_deref()
+            (message.to_agent == "orchestrator"
+                || Some(message.to_agent.as_str()) == task.assignee.as_deref())
+                && review_request_id
+                    .map(|request_id| message.id > request_id)
+                    .unwrap_or(false)
         })
     } else {
         None
@@ -319,6 +405,59 @@ pub(crate) fn set_task_status_in_tx(
     let decision = workflow::check_transition(&task.status, status, &context)?;
     if decision == TransitionDecision::Noop {
         return Ok(false);
+    }
+    if status == "done" && task.status != "in_review" {
+        return Err(contract_error(
+            "review_candidate_required",
+            "done requires an active in_review candidate; force cannot bypass review",
+            actor,
+            Some(task_id),
+            Some(&task.status),
+            Some(status),
+        ));
+    }
+    let mut approved_candidate = None;
+    let mut approved_verdict_id = None;
+    if status == "implemented" && task.status != "in_review" {
+        let (_, head) = workspace::capture_head(conn, task_id, actor)?;
+        workspace::update_workspace_state(conn, task_id, "implemented", Some(&head))?;
+    } else if action == TransitionAction::RequestReview {
+        let task_workspace = workspace::require_task_workspace(conn, task_id, actor)?;
+        let expected = task_workspace.head_commit.as_deref().ok_or_else(|| {
+            contract_error(
+                "review_candidate_required",
+                "task has no recorded implementation head",
+                actor,
+                Some(task_id),
+                Some(&task.status),
+                Some(status),
+            )
+        })?;
+        workspace::verify_head(conn, task_id, expected, actor)?;
+    }
+    if task.status == "in_review" && matches!(status, "done" | "implemented") {
+        let candidate =
+            verify_review_candidate(conn, task_id, (role == "reviewer").then_some(actor), actor)?;
+        if status == "done" {
+            let approved_verdict = reviewer_verdict(conn, task_id, &candidate.reviewer_id)?
+                .filter(|message| {
+                    (message.to_agent == "orchestrator"
+                        || Some(message.to_agent.as_str()) == task.assignee.as_deref())
+                        && message.id > candidate.review_message_id
+                })
+                .ok_or_else(|| {
+                    contract_error(
+                        "review_verdict_required",
+                        "done requires a verdict newer than the exact review candidate; force cannot bypass it",
+                        actor,
+                        Some(task_id),
+                        Some(&task.status),
+                        Some(status),
+                    )
+                })?;
+            approved_verdict_id = Some(approved_verdict.id);
+            approved_candidate = Some(candidate);
+        }
     }
     let assignment_id = latest_assign_id(conn, task_id)?;
     if decision == TransitionDecision::Forced {
@@ -363,6 +502,40 @@ pub(crate) fn set_task_status_in_tx(
             Some(status),
         ));
     }
+    if task.status == "in_review" && status != "in_review" {
+        let candidate = match approved_candidate.as_ref() {
+            Some(candidate) => candidate.clone(),
+            None => active_review_candidate(
+                conn,
+                task_id,
+                (role == "reviewer").then_some(actor),
+                actor,
+            )?,
+        };
+        let candidate_state = match status {
+            "done" => "approved",
+            "blocked" => "blocked",
+            _ => "returned",
+        };
+        set_review_candidate_state(conn, candidate.review_message_id, candidate_state)?;
+    }
+    workspace::update_workspace_state(conn, task_id, status, None)?;
+    if let Some(candidate) = approved_candidate.as_ref() {
+        log_event(
+            conn,
+            actor,
+            "task.review_approved",
+            Some(task_id),
+            &json!({
+                "review_message_id": candidate.review_message_id,
+                "verdict_message_id": approved_verdict_id,
+                "base_commit": candidate.base_commit,
+                "head_commit": candidate.head_commit,
+                "origin": origin,
+            })
+            .to_string(),
+        )?;
+    }
     annotate_task_event(conn, actor, origin, task_id)?;
     log_event(
         conn,
@@ -395,7 +568,15 @@ pub(crate) fn set_task_status_in_tx(
                 actor,
                 "task.review_verdict_applied",
                 Some(task_id),
-                &format!("verdict message {} -> {}", verdict.id, status),
+                &format!(
+                    "verdict message {} -> {} (head {})",
+                    verdict.id,
+                    status,
+                    approved_candidate
+                        .as_ref()
+                        .map(|candidate| candidate.head_commit.as_str())
+                        .unwrap_or("unknown")
+                ),
             )?;
         }
     }
@@ -620,6 +801,7 @@ pub(crate) struct AssignRequest<'a> {
     pub origin: &'a str,
     pub delivery: AssignmentDelivery,
     pub lease_expires: Option<&'a str>,
+    pub worktree_root: Option<&'a Path>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -806,6 +988,13 @@ pub(crate) fn assign_task_in_tx(
     if let Some(existing) = active.as_ref() {
         if existing.to_agent == request.agent_id && !request.force {
             ensure_agent_capacity(conn, request.agent_id, task.id, request.actor)?;
+            workspace::ensure_task_workspace(
+                conn,
+                &task,
+                request.actor,
+                request.origin,
+                request.worktree_root,
+            )?;
             if request.delivery == AssignmentDelivery::LaunchPrompt {
                 let payload = assignment_payload(request.payload_json, request.delivery)?;
                 conn.execute(
@@ -855,6 +1044,13 @@ pub(crate) fn assign_task_in_tx(
         if let Some(existing) = latest_message(conn, task.id, "assign", Some(request.agent_id))? {
             if task.assignee.as_deref() == Some(request.agent_id) {
                 ensure_agent_capacity(conn, request.agent_id, task.id, request.actor)?;
+                workspace::ensure_task_workspace(
+                    conn,
+                    &task,
+                    request.actor,
+                    request.origin,
+                    request.worktree_root,
+                )?;
                 if request.delivery == AssignmentDelivery::LaunchPrompt {
                     let payload = assignment_payload(request.payload_json, request.delivery)?;
                     conn.execute(
@@ -873,6 +1069,13 @@ pub(crate) fn assign_task_in_tx(
     }
 
     ensure_agent_capacity(conn, request.agent_id, task.id, request.actor)?;
+    workspace::ensure_task_workspace(
+        conn,
+        &task,
+        request.actor,
+        request.origin,
+        request.worktree_root,
+    )?;
     conn.execute(
         "UPDATE messages SET status = 'done' WHERE task_id = ? AND type = 'assign' \
          AND status IN ('pending', 'ack')",
@@ -950,6 +1153,7 @@ pub fn claim_task(
     agent: &str,
     orchestrator: &str,
     lease_seconds: i64,
+    worktree_root: Option<&Path>,
 ) -> Result<Option<Task>> {
     transaction_immediate(conn, || {
         require_agent(conn, agent)?;
@@ -988,6 +1192,7 @@ pub fn claim_task(
                 origin: workflow::origin::CLI,
                 delivery: AssignmentDelivery::Inbox,
                 lease_expires: Some(&lease),
+                worktree_root,
             },
         )?;
         log_event(conn, agent, "task.claimed", Some(task.id), &task.title)?;
@@ -1009,6 +1214,7 @@ pub fn send_message(
     force: bool,
     reason: Option<&str>,
     origin: &str,
+    worktree_root: Option<&Path>,
 ) -> Result<SendOutcome> {
     if !MESSAGE_TYPES.contains(&message_type) {
         bail!("invalid type '{message_type}'; expected one of {MESSAGE_TYPES:?}");
@@ -1048,6 +1254,7 @@ pub fn send_message(
                     origin,
                     delivery: AssignmentDelivery::Inbox,
                     lease_expires: None,
+                    worktree_root,
                 },
             );
         }
@@ -1076,6 +1283,39 @@ pub fn send_message(
                     duplicate: true,
                 });
             }
+        }
+        if message_type == "review.verdict" {
+            let verdict_task_id = task_id.ok_or_else(|| {
+                contract_error(
+                    "review_candidate_required",
+                    "review verdicts require --task and an active review candidate",
+                    from_agent,
+                    None,
+                    None,
+                    Some(message_type),
+                )
+            })?;
+            let verdict_task = task_by_id(conn, verdict_task_id)?.ok_or_else(|| {
+                contract_error(
+                    "task_not_found",
+                    format!("task {verdict_task_id} not found"),
+                    from_agent,
+                    Some(verdict_task_id),
+                    None,
+                    Some(message_type),
+                )
+            })?;
+            if verdict_task.status != "in_review" {
+                return Err(contract_error(
+                    "review_candidate_required",
+                    "review verdicts require an active in_review candidate",
+                    from_agent,
+                    Some(verdict_task_id),
+                    Some(&verdict_task.status),
+                    Some(message_type),
+                ));
+            }
+            verify_review_candidate(conn, verdict_task_id, Some(from_agent), from_agent)?;
         }
         let message_id = insert_message_in_tx(
             conn,
@@ -1170,6 +1410,9 @@ pub struct ReviewResult {
     pub status: String,
     pub outbox_id: i64,
     pub duplicate: bool,
+    pub worktree_path: String,
+    pub base_commit: String,
+    pub head_commit: String,
 }
 
 fn message_outbox_id(conn: &Connection, message_id: i64) -> Result<i64> {
@@ -1188,6 +1431,7 @@ fn find_reviewer(
     reviewer_id: Option<&str>,
     task_id: i64,
     requester: &str,
+    task_workspace: &TaskWorkspace,
 ) -> Result<String> {
     if let Some(reviewer_id) = reviewer_id {
         let found = conn
@@ -1201,6 +1445,19 @@ fn find_reviewer(
             bail!("reviewer '{reviewer_id}' not found");
         }
         ensure_agent_capacity(conn, reviewer_id, task_id, requester)?;
+        if !workspace::reviewer_workspace_matches(conn, reviewer_id, task_workspace)? {
+            return Err(contract_error(
+                "reviewer_workspace_mismatch",
+                format!(
+                    "reviewer '{reviewer_id}' is not in task worktree {}; stop and respawn with 'orch spawn --agent {reviewer_id} --role reviewer --task {task_id}'",
+                    task_workspace.worktree_path
+                ),
+                requester,
+                Some(task_id),
+                Some("implemented"),
+                Some("in_review"),
+            ));
+        }
         return Ok(reviewer_id.into());
     }
     let mut statement =
@@ -1213,11 +1470,11 @@ fn find_reviewer(
         let busy = active_task_ids_for_agent(conn, &reviewer)?
             .into_iter()
             .any(|id| id != task_id);
-        if !busy {
+        if !busy && workspace::reviewer_workspace_matches(conn, &reviewer, task_workspace)? {
             return Ok(reviewer);
         }
     }
-    bail!("no reviewer agent with capacity; spawn one with 'orch spawn --agent rev-1 --role reviewer'")
+    bail!("no reviewer agent with capacity in the task worktree; spawn one with 'orch spawn --agent rev-1 --role reviewer --task {task_id}'")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1256,11 +1513,18 @@ pub fn request_review(
         validate_force(requester, task_id, &task.status, "in_review", force, reason)?;
         let existing = latest_review_request(conn, task_id)?;
         if task.status == "in_review" {
+            let task_workspace = workspace::require_task_workspace(conn, task_id, requester)?;
             if let Some(existing) = existing {
                 let same_reviewer = reviewer_id
                     .map(|id| id == existing.to_agent)
                     .unwrap_or(true);
                 if same_reviewer && !force {
+                    let candidate = verify_review_candidate(
+                        conn,
+                        task_id,
+                        Some(&existing.to_agent),
+                        requester,
+                    )?;
                     let outbox_id = message_outbox_id(conn, existing.id)?;
                     return Ok(ReviewResult {
                         task_id,
@@ -1269,6 +1533,9 @@ pub fn request_review(
                         status: "in_review".into(),
                         outbox_id,
                         duplicate: true,
+                        worktree_path: task_workspace.worktree_path.clone(),
+                        base_commit: candidate.base_commit,
+                        head_commit: candidate.head_commit,
                     });
                 }
             }
@@ -1291,7 +1558,19 @@ pub fn request_review(
                 Some("in_review"),
             ));
         }
-        let reviewer = find_reviewer(conn, reviewer_id, task_id, requester)?;
+        let task_workspace = workspace::require_task_workspace(conn, task_id, requester)?;
+        let head_commit = task_workspace.head_commit.clone().ok_or_else(|| {
+            contract_error(
+                "review_candidate_required",
+                "task has no recorded implementation head",
+                requester,
+                Some(task_id),
+                Some(&task.status),
+                Some("in_review"),
+            )
+        })?;
+        workspace::verify_head(conn, task_id, &head_commit, requester)?;
+        let reviewer = find_reviewer(conn, reviewer_id, task_id, requester, &task_workspace)?;
         if let Some(previous) = existing {
             conn.execute(
                 "UPDATE messages SET status = 'done' WHERE id = ? AND status IN ('pending', 'ack')",
@@ -1307,6 +1586,13 @@ pub fn request_review(
         });
         let thread = format!("task-{task_id}");
         let assignment_id = latest_assign_id(conn, task_id)?;
+        let payload = json!({
+            "worktree_path": &task_workspace.worktree_path,
+            "branch": &task_workspace.branch,
+            "base_commit": &task_workspace.base_commit,
+            "head_commit": &head_commit,
+        })
+        .to_string();
         let message_id = insert_message_in_tx(
             conn,
             &NewMessage {
@@ -1316,12 +1602,24 @@ pub fn request_review(
                 to_agent: &reviewer,
                 message_type: "review.request",
                 body: &text,
-                payload_json: "{}",
+                payload_json: &payload,
                 status: "pending",
                 idempotency_key: None,
                 origin,
                 assignment_id,
             },
+        )?;
+        conn.execute(
+            "INSERT INTO review_candidates \
+             (review_message_id, task_id, reviewer_id, base_commit, head_commit, state) \
+             VALUES (?, ?, ?, ?, ?, 'in_review')",
+            (
+                message_id,
+                task_id,
+                &reviewer,
+                &task_workspace.base_commit,
+                &head_commit,
+            ),
         )?;
         set_task_status_in_tx(
             conn,
@@ -1349,6 +1647,9 @@ pub fn request_review(
                 "message_id": message_id,
                 "from": task.status,
                 "to": "in_review",
+                "worktree_path": &task_workspace.worktree_path,
+                "base_commit": &task_workspace.base_commit,
+                "head_commit": &head_commit,
             }),
             Some(task_id),
             Some(&thread),
@@ -1365,6 +1666,9 @@ pub fn request_review(
             status: "in_review".into(),
             outbox_id,
             duplicate: false,
+            worktree_path: task_workspace.worktree_path,
+            base_commit: task_workspace.base_commit,
+            head_commit,
         })
     })
 }

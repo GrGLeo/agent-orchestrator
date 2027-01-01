@@ -39,15 +39,19 @@ orch up --cwd ~/code/my-project
 # In another terminal, create and delegate work
 orch task create --title "Implement login" --spec "Add OAuth2 with GitHub"
 orch spawn --agent dev-1 --role developer --task 1
-orch spawn --agent rev-1 --role reviewer
 
-# Event-driven autopilot with polling fallback
+# After the developer commits and marks the task implemented:
+orch spawn --agent rev-1 --role reviewer --task 1
+
+# Optional event-driven autopilot with polling fallback
 orch watch --auto-review
 ```
 
 `orch up` and `orch spawn` place the directory containing the current `orch`
 binary on each pane's `PATH` and set `ORCH_DB`, so agents can coordinate through
-the same executable.
+the same executable. The primary checkout passed to `orch up` must be a Git
+repository for task assignment. Task agents receive dedicated worktrees rather
+than sharing that primary directory.
 
 ## Tasks and messages
 
@@ -89,6 +93,42 @@ spawn reuses it and marks it `ack` with `delivery = "launch_prompt"`.
 Reassignment requires `--force` and `--reason`, supersedes the previous active
 assignment, and still enforces the target agent's capacity.
 
+## Task worktrees and review candidates
+
+Every assignment resolves a durable task Git identity before launch. By default,
+a primary checkout at `/home/leo/code/my-project` uses:
+
+```text
+/home/leo/code/.orch/my-project/task-<id>
+```
+
+The branch is `orch/task-<id>-<slug>`. The repository default head is recorded
+as the full base SHA at first assignment. Pin a different base with
+`orch task create --base-commit <sha>`, or choose another parent root before
+assignment with `--worktree-root <path>` (also available as
+`ORCH_WORKTREE_ROOT`). Respawn and reassignment reuse the recorded path and
+branch; missing or invalid worktrees produce a recovery error instead of a
+silent reset.
+
+Developers commit all intended changes and leave the worktree clean before
+`implemented`. The review request stores the worktree path, branch, base, and
+exact head in its payload and in `review_candidates`. Developer and reviewer
+panes for the same task share this worktree. Spawn the reviewer after
+implementation with `orch spawn --agent rev-1 --role reviewer --task N`.
+Headless reviewers without a pane are also supported.
+
+Entering `in_review` freezes the candidate. The CLI verifies HEAD and
+cleanliness before verdicts and approval. Mutation blocks `done`, including
+with force, and requires a return to `in_progress` plus a new committed
+candidate. Use `orch worktree list` to inspect paths, branches, states, and
+commits.
+
+Worktrees survive stop, requeue, reassignment, and `done`. Only an explicit
+`orch worktree cleanup --task N` removes an approved clean worktree. Dirty
+worktrees and commits not contained in another local branch are preserved.
+Cleanup retains the branch and audit metadata; branch deletion is separate.
+The orchestrator never pushes, creates forks or PRs/MRs, or merges.
+
 Reviewers must post a `review.verdict` before approval or returning work:
 
 ```bash
@@ -109,7 +149,8 @@ review-entry, and one-task capacity invariants cannot be bypassed. A normal
   Active tasks require `--force` and `--reason`; assigned work is requeued and
   active reviews return to `implemented`. Done work releases capacity.
 - `orch spawn --agent dev-1 --role developer --task N` revives the same ID in
-  a fresh tab.
+  a fresh tab and reuses the task's recorded worktree. Stopping a tab never
+  deletes that worktree.
 - Spawned tickets are delivered once in the launch prompt. Their assign
   message is stored as `ack`, preventing duplicate inbox/watcher notifications.
 - File-write approval is version-aware:
@@ -192,9 +233,12 @@ The supervisor launches at most one pending assign message per tick in the
 agent's herdr pane and enforces the same capacity and transition contract as
 interactive agents. Its default worker command invokes the **current Rust
 `orch` executable**—no Python interpreter. Workers heartbeat and extend leases,
-record output under `.orch/`, post a result message, and mark tasks
-`implemented` or `blocked` through the shared contract. Expired leases can be
-requeued with `orch task requeue`, which also releases stale assignments.
+run in the resolved task worktree, record output in a sibling `task-N-logs/`
+directory outside that worktree, post a result message, and mark tasks
+`implemented` or `blocked` through the shared contract. Workers must commit
+intended changes and leave the worktree clean before `implemented`. Expired
+leases can be requeued with `orch task requeue`, which also releases stale
+assignments without deleting Git state.
 
 ## MCP
 
@@ -217,7 +261,10 @@ Existing databases can be used directly; `orch init` automatically migrates the
 legacy task-status constraint while preserving rows and autoincrement values.
 Workflow migration also supersedes duplicate active assignments, adds the
 watcher event-ID column, and creates the active-assignment uniqueness index.
-No Python installation is needed after switching to the Rust binary.
+Workspace migration additively creates `task_workspaces` and
+`review_candidates` and adds the optional task base-commit override without
+rebuilding existing task rows. No Python installation is needed after switching
+to the Rust binary.
 
 ## Architecture decisions
 
@@ -245,6 +292,7 @@ assignment capacity and concurrent reassignment, review deduplication and
 verdicts, force audits, real SQLite migrations, structured MCP errors, embedded
 templates, fake-herdr interactive lifecycle, event metadata and replay,
 recipient routing and result/verdict notification coalescing, headless
-workers/supervisor, and real Unix socket wakeups
-with a 60-second poll interval. Real vibe compatibility validation remains a
-manual process outside the workflow-contract milestone.
+workers/supervisor, real Unix socket wakeups with a 60-second poll interval,
+and real temporary-Git worktree isolation, candidate freeze/re-review, custom
+base/root handling, and cleanup safety. Real vibe compatibility validation
+remains a manual process outside the workflow-contract milestone.

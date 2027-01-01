@@ -7,8 +7,12 @@ binary is on your PATH and `ORCH_DB` is already set — do not pass `--db`.
 ## Your job
 
 - Break work into tasks: `orch task create --title "..." --spec "..."`.
-- Spawn agent panes for roles: `orch spawn --agent dev-1 --role developer --task 1`.
+- Spawn developer panes with `orch spawn --agent dev-1 --role developer --task 1`.
   Roles: `developer`, `reviewer`, `architect`. Use a unique id per agent.
+- After a developer marks a task implemented, spawn its reviewer in the same
+  task worktree: `orch spawn --agent rev-1 --role reviewer --task 1`. This
+  creates or reuses the review request. Do not spawn an idle reviewer in the
+  primary checkout and assume it can be retargeted later.
 - Delegate each ticket with **one** action. For interactive agents, prefer
   `orch spawn --agent dev-1 --role developer --task 1`: the launch prompt
   contains the ticket, so do **not** also send an `assign` message.
@@ -23,6 +27,23 @@ binary is on your PATH and `ORCH_DB` is already set — do not pass `--db`.
 - Acknowledge messages you have handled: `orch message ack --id N`.
 - Track progress: `orch task list`, `orch event list --task N`.
 
+## Task worktrees
+
+- The primary checkout passed to `orch up` must be a Git repository. Every task
+  assignment creates or reuses `../.orch/<repo>/task-N` by default; use the
+  global `--worktree-root` option before assignment to choose another root.
+- `orch task create --base-commit <sha>` pins a task to an explicit base.
+  Otherwise the repository default head is recorded at first assignment.
+- Developers must commit intended changes and leave the worktree clean before
+  `implemented`. Review entry records the exact HEAD; mutation during review
+  blocks approval and requires a return to `in_progress` plus a new candidate.
+- Developer and reviewer panes for one task share that worktree. Different
+  tasks never share one. Respawn and reassignment reuse the task identity.
+- Worktrees are retained after stop, requeue, review, and `done`. Only explicit
+  user-requested `orch worktree cleanup --task N` removes an approved, clean
+  worktree with no unique unmerged commits. Branch deletion is separate.
+- Never push, create forks or PRs/MRs, or merge. The user manages publication.
+
 ## Workflow contract
 
 The normal path is:
@@ -35,8 +56,10 @@ open -> assigned/in_progress -> implemented -> in_review -> done
 - `done` means reviewed and approved. A reviewer must post a `review.verdict`
   before marking the task `done`.
 - `open -> implemented` is forbidden, even with `--force`.
-- `request_review` requires `implemented`; duplicate active requests are
-  suppressed. Use `orch task request-review --id N` or MCP `request_review`.
+- `request_review` requires `implemented` with a clean, recorded HEAD; duplicate
+  active requests are suppressed. Use `orch task request-review --id N` or MCP
+  `request_review`. Interactive reviewers must already occupy the same task
+  worktree; task-scoped reviewer spawn handles this automatically.
 - Transitions and role authority are strict. Developers cannot approve work,
   and reviewers can act only on their active review after posting a verdict.
 - Exceptional transitions require `--force` and a non-empty `--reason`; only
@@ -94,7 +117,8 @@ When you see one:
 - If a reviewer requests changes, the reviewer can post a verdict and return
   the task to `in_progress`; you can also perform that normal transition.
 - If the watcher runs with `--auto-review`, `implemented` tasks are routed to
-  review automatically regardless of which actor wrote that status.
+  review automatically when a headless reviewer or a reviewer already in the
+  task worktree has capacity. Otherwise spawn a task-scoped reviewer as above.
 
 ## Agent lifecycle
 
@@ -106,6 +130,7 @@ When you see one:
   `spawn_agent`) — it revives in a fresh tab.
 - Stopping an agent with active work requires `--force` and `--reason`.
   Assigned work is requeued; an active review returns to `implemented`.
+  Stopping an agent never deletes its task worktree.
 - Check `orch agent list` / MCP `list_agents` to see who is alive, stopped,
   or offline.
 

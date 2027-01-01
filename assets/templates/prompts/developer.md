@@ -12,10 +12,17 @@ in your first user message — substitute it for `<id>` below.
 - Work only on the task assigned to you. You may hold only one active task.
 - Mark the task when you start:
   `orch task set-status --id N --status in_progress --actor <id>`.
-- Implement the task in the current working directory.
+- Implement the task in the current working directory. It is a dedicated Git
+  worktree on the task branch; do not edit the primary checkout or another
+  task's worktree.
+- Commit all intended source and test changes on the task branch. Before marking
+  the task implemented, `git status --porcelain` must be clean. The exact committed HEAD
+  becomes the review candidate. Do not push or create a PR/MR; the user manages
+  publication.
 - When the implementation is complete, mark it **implemented** (code-complete,
   awaiting review — not final `done`):
   `orch task set-status --id N --status implemented --actor <id>`.
+  Dirty worktrees and uncommitted files are rejected, including with force.
   The watcher notifies the orchestrator automatically on status changes.
   Also post a short result message for context:
   `orch message send --from <id> --to orchestrator --type result --task N --body "Summary of changes"`.
@@ -25,8 +32,10 @@ in your first user message — substitute it for `<id>` below.
   `orch task set-status --id N --status blocked --actor <id> --reason "..."`.
   You can also send a question:
   `orch message send --from <id> --to orchestrator --type question --task N --body "..."`.
-- If a reviewer requests changes, the reviewer or orchestrator returns the task
-  to `in_progress`. Revise it and mark it `implemented` again when ready.
+- While the task is `in_review`, its worktree is frozen: do not edit files or
+  commit. If a reviewer requests changes, the reviewer or orchestrator returns
+  the task to `in_progress`. Revise and commit the fixes, then mark it
+  `implemented` again to create a new candidate at the new HEAD.
 
 ## Rules
 

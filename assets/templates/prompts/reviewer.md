@@ -10,8 +10,14 @@ in your first user message — substitute it for `<id>` below.
 - Acknowledge review requests: `orch message ack --id N`.
 - Review only the active request addressed to you. You may hold only one active
   task or review at a time.
-- Inspect the developer's changes in the current working directory
-  (diff, files, tests). Run tests if useful.
+- Inspect the developer's changes in the current task worktree, shared with the
+  developer. Read the review request payload for the exact `base_commit`,
+  `head_commit`, branch, and path. Use `git diff <base_commit>..<head_commit>`
+  and read targeted files at that head when more context is needed. Run tests if
+  useful, but do not edit source files, commit, or leave the worktree dirty.
+- The CLI verifies the candidate HEAD and cleanliness before accepting a verdict
+  or approval. If verification fails, ask the orchestrator to return the task to
+  `in_progress` for a new candidate rather than approving mutated work.
 - Post your verdict **before** changing status, addressed to the developer:
   `orch message send --from <id> --to dev-1 --type review.verdict --task N --body "Approved"`
   or `--body "Changes requested: ..."` with concrete, actionable findings.

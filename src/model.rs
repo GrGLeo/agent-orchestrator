@@ -10,6 +10,7 @@ pub struct Task {
     pub status: String,
     pub assignee: Option<String>,
     pub lease_expires: Option<String>,
+    pub base_commit_override: Option<String>,
     pub created_at: String,
 }
 
@@ -23,6 +24,7 @@ impl Task {
             status: row.get("status")?,
             assignee: row.get("assignee")?,
             lease_expires: row.get("lease_expires")?,
+            base_commit_override: row.get("base_commit_override")?,
             created_at: row.get("created_at")?,
         })
     }
@@ -103,6 +105,60 @@ impl Workspace {
             tab_id: row.get("tab_id")?,
             pane_id: row.get("pane_id")?,
             cwd: row.get("cwd")?,
+            created_at: row.get("created_at")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskWorkspace {
+    pub task_id: i64,
+    pub worktree_path: String,
+    pub branch: String,
+    pub base_commit: String,
+    pub head_commit: Option<String>,
+    pub state: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl TaskWorkspace {
+    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            task_id: row.get("task_id")?,
+            worktree_path: row.get("worktree_path")?,
+            branch: row.get("branch")?,
+            base_commit: row.get("base_commit")?,
+            head_commit: row.get("head_commit")?,
+            state: row.get("state")?,
+            created_at: row.get("created_at")?,
+            updated_at: row.get("updated_at")?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReviewCandidate {
+    pub review_message_id: i64,
+    pub task_id: i64,
+    pub reviewer_id: String,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub forge_pull_request_ref: Option<String>,
+    pub state: String,
+    pub created_at: String,
+}
+
+impl ReviewCandidate {
+    pub fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            review_message_id: row.get("review_message_id")?,
+            task_id: row.get("task_id")?,
+            reviewer_id: row.get("reviewer_id")?,
+            base_commit: row.get("base_commit")?,
+            head_commit: row.get("head_commit")?,
+            forge_pull_request_ref: row.get("forge_pull_request_ref")?,
+            state: row.get("state")?,
             created_at: row.get("created_at")?,
         })
     }

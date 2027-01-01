@@ -3,7 +3,9 @@ mod common;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use common::{command, run_err, run_ok, scalar, scalar_i64};
+use common::{
+    command, init_git_repo, register_primary_workspace, run_err, run_ok, scalar, scalar_i64,
+};
 
 fn register(db: &std::path::Path, id: &str, role: &str) {
     run_ok(command(db).args(["agent", "register", "--id", id, "--role", role]));
@@ -17,6 +19,9 @@ fn task_message_review_flow() {
     register(&db, "orchestrator", "orchestrator");
     register(&db, "dev-1", "developer");
     register(&db, "rev-1", "reviewer");
+    let project = temp.path().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(&db, &project);
     run_ok(command(&db).args([
         "task",
         "create",
@@ -108,6 +113,9 @@ fn idempotency_ack_and_lease_requeue() {
             .contains("done question")
     );
 
+    let project = temp.path().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(&db, &project);
     run_ok(command(&db).args(["task", "create", "--title", "Lease task"]));
     run_ok(command(&db).args(["task", "claim", "--agent", "dev-1"]));
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -273,8 +281,26 @@ fn init_migrates_legacy_status_constraint() {
         "Legacy"
     );
     assert_eq!(scalar(&db, "SELECT status FROM tasks WHERE id = 1"), "done");
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'base_commit_override'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('task_workspaces', 'review_candidates')"
+        ),
+        2
+    );
     register(&db, "orchestrator", "orchestrator");
     register(&db, "dev-1", "developer");
+    let project = temp.path().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(&db, &project);
     run_ok(command(&db).args(["task", "create", "--title", "New task"]));
     run_ok(command(&db).args(["task", "claim", "--agent", "dev-1"]));
     run_ok(command(&db).args([
@@ -393,6 +419,9 @@ fn register_contract_agents(db: &std::path::Path) {
     ] {
         register(db, id, role);
     }
+    let project = db.parent().unwrap().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(db, &project);
 }
 
 fn create_task(db: &std::path::Path, title: &str) {

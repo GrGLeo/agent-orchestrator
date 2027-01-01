@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{command, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
+use common::{command, init_git_repo, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
 
 struct Env {
     _temp: tempfile::TempDir,
@@ -27,7 +27,7 @@ impl Env {
         let agents = temp.path().join("agents");
         let prompts = temp.path().join("prompts");
         let project = temp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
+        init_git_repo(&project);
         let sock = temp.path().join("bus.sock");
         let env = Self {
             _temp: temp,
@@ -92,6 +92,13 @@ impl Env {
         run_ok(self.cmd().args(["task", "create", "--title", title]));
     }
 
+    fn register(&self, agent: &str, role: &str) {
+        run_ok(
+            self.cmd()
+                .args(["agent", "register", "--id", agent, "--role", role]),
+        );
+    }
+
     fn watch_once(&self, auto_review: bool) -> String {
         let mut cmd = self.cmd();
         cmd.args(["watch", "--once", "--herdr-binary", self.fake.binary()]);
@@ -127,7 +134,7 @@ fn interactive_lifecycle_and_auto_review() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     env.watch_once(false);
     run_ok(env.cmd().args([
         "task",
@@ -200,7 +207,7 @@ fn interactive_lifecycle_and_auto_review() {
             &env.db,
             "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'"
         ),
-        "w1:t4"
+        "w1:t3"
     );
 }
 
@@ -209,7 +216,7 @@ fn socket_wakeup_beats_long_poll_interval() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     let child = env
         .cmd()
         .args([
@@ -306,7 +313,6 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
     env.watch_once(false);
 
     run_ok(env.cmd().args([
@@ -319,7 +325,17 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
         "--actor",
         "dev-1",
     ]));
-    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.spawn("rev-1", "reviewer", Some(1));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT cwd FROM workspaces WHERE agent_id = 'rev-1'"
+        ),
+        scalar(
+            &env.db,
+            "SELECT worktree_path FROM task_workspaces WHERE task_id = 1"
+        )
+    );
     let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
     assert_eq!(result["nudged"], serde_json::json!(["rev-1"]));
     let log = std::fs::read_to_string(&env.fake.log).unwrap();
@@ -383,7 +399,7 @@ fn orchestrator_implemented_still_triggers_auto_review() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     env.watch_once(false);
     run_ok(env.cmd().args([
         "task",
@@ -604,7 +620,18 @@ fn review_verdict_routes_to_developer_and_orchestrator() {
     let env = Env::new();
     env.create_task("Verdict routing");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
     run_ok(env.cmd().args([
         "message",
         "send",
@@ -694,7 +721,7 @@ fn reviewer_capacity_is_checked_and_auto_selection_skips_busy_reviewers() {
     let env = Env::new();
     env.create_task("First review");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",
@@ -726,7 +753,7 @@ fn reviewer_capacity_is_checked_and_auto_selection_skips_busy_reviewers() {
         );
     assert!(error.contains("agent_capacity_conflict"), "{error}");
 
-    env.spawn("rev-2", "reviewer", None);
+    env.register("rev-2", "reviewer");
     run_ok(env.cmd().args(["task", "request-review", "--id", "2"]));
     assert_eq!(
         scalar(
@@ -861,7 +888,7 @@ fn verdict_and_review_status_produce_one_orchestrator_wakeup() {
     let env = Env::new();
     env.create_task("Verdict notification");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",
@@ -923,7 +950,7 @@ fn undelivered_verdict_falls_back_to_status_notification() {
     let env = Env::new();
     env.create_task("Verdict fallback");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",
@@ -1003,7 +1030,7 @@ fn status_after_an_earlier_verdict_still_notifies() {
     let env = Env::new();
     env.create_task("Verdict delivery race");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",

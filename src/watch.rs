@@ -97,6 +97,44 @@ fn task_nudge_text(change: &Value) -> String {
     )
 }
 
+fn verdict_wakeup_sent(
+    conn: &Connection,
+    task_id: i64,
+    actor: &str,
+    to_status: &str,
+) -> Result<bool> {
+    let role = conn
+        .query_row("SELECT role FROM agents WHERE id = ?", [actor], |row| {
+            row.get::<_, String>(0)
+        })
+        .optional()?;
+    if role.as_deref() != Some("reviewer") {
+        return Ok(false);
+    }
+    let verdict_id = conn
+        .query_row(
+            "SELECT m.id FROM messages m JOIN tasks t ON t.id = m.task_id \
+             WHERE m.task_id = ? AND m.from_agent = ? AND m.type = 'review.verdict' \
+             AND (m.to_agent = 'orchestrator' OR m.to_agent = t.assignee) \
+             ORDER BY m.id DESC LIMIT 1",
+            (task_id, actor),
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    let Some(verdict_id) = verdict_id else {
+        return Ok(false);
+    };
+    let delivered_status = conn
+        .query_row(
+            "SELECT task_status FROM notification_receipts \
+             WHERE agent_id = 'orchestrator' AND message_id = ?",
+            [verdict_id],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .optional()?;
+    Ok(delivered_status.flatten().as_deref() == Some(to_status))
+}
+
 fn reconcile_task(
     conn: &Connection,
     client: &HerdrClient,
@@ -270,10 +308,12 @@ fn reconcile_task(
             }
         }
     }
-    if options.nudge_orchestrator
-        && workflow::task_notification_recipient(change["actor"].as_str().unwrap_or(""))
-            == Some("orchestrator")
-    {
+    let actor = change["actor"].as_str().unwrap_or("");
+    let notify_orchestrator = options.nudge_orchestrator
+        && workflow::task_notification_recipient(actor) == Some("orchestrator");
+    let verdict_already_sent = notify_orchestrator
+        && verdict_wakeup_sent(conn, task.id, actor, change["to"].as_str().unwrap_or(""))?;
+    if notify_orchestrator && !verdict_already_sent {
         if let Some(pane) = orch_pane {
             if let Err(error) = client.pane_run(pane, &task_nudge_text(&change)) {
                 transaction(conn, || {
@@ -329,7 +369,8 @@ fn nudge_agent(
     }
     let (max_id, count) = conn.query_row(
         "SELECT MAX(id), COUNT(*) FROM messages \
-         WHERE to_agent = ? AND from_agent != ? AND status = 'pending'",
+         WHERE to_agent = ? AND from_agent != ? AND status = 'pending' \
+         AND NOT (type = 'result' AND to_agent = 'orchestrator')",
         (agent_id, agent_id),
         |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
     )?;
@@ -371,6 +412,15 @@ fn nudge_agent(
              last_nudged_message_id = excluded.last_nudged_message_id, \
              last_nudge_at = excluded.last_nudge_at",
             (agent_id, max_id, now()),
+        )?;
+        conn.execute(
+            "INSERT OR IGNORE INTO notification_receipts \
+             (agent_id, message_id, notified_at, task_status) \
+             SELECT ?, m.id, ?, t.status FROM messages m \
+             LEFT JOIN tasks t ON t.id = m.task_id \
+             WHERE m.to_agent = ? AND m.from_agent != ? AND m.status = 'pending' AND m.id <= ? \
+             AND NOT (m.type = 'result' AND m.to_agent = 'orchestrator')",
+            (agent_id, now(), agent_id, agent_id, max_id),
         )?;
         log_event(
             conn,
@@ -451,6 +501,16 @@ fn nudge_routed_event(
              last_nudged_message_id = excluded.last_nudged_message_id, \
              last_nudge_at = excluded.last_nudge_at",
             (agent_id, message_id, now()),
+        )?;
+        let task_status = if task_id == 0 {
+            None
+        } else {
+            task_by_id(conn, task_id)?.map(|task| task.status)
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO notification_receipts \
+             (agent_id, message_id, notified_at, task_status) VALUES (?, ?, ?, ?)",
+            (agent_id, message_id, now(), task_status),
         )?;
         log_event(
             conn,

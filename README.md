@@ -153,11 +153,20 @@ The watcher:
 
 Envelopes include `schema_version`, `event_id`, `actor`, `origin`,
 `occurred_at`, stable task/message/assignment IDs, and transition from/to
-values. Notifications derive from that metadata: direct and self-addressed
-mail never nudge the sender, orchestrator-initiated changes do not nudge the
-orchestrator, and developer/reviewer changes still notify the appropriate
-recipients. Review verdicts route to the developer and orchestrator.
-`implemented` transitions trigger auto-review regardless of their writer.
+values. Notifications derive from that metadata: self-addressed mail never
+nudges the sender, orchestrator-initiated changes do not nudge the
+orchestrator, and developer/reviewer changes notify the appropriate recipients.
+
+Logical notifications are coalesced rather than merely deduplicated by event ID:
+
+- Result reports stay pending in the orchestrator's inbox, but their associated
+  `implemented`/`blocked` status event is the only wake-up.
+- Review verdicts route to the developer and orchestrator. Actual deliveries
+  and the observed task status are recorded in `notification_receipts`. A
+  verdict that already exposed the resulting status suppresses the duplicate
+  status nudge; an undelivered verdict or a later real transition still
+  notifies.
+- `implemented` transitions trigger auto-review regardless of their writer.
 
 ```bash
 # Default socket: ~/.orch/bus-<database-hash>.sock
@@ -231,6 +240,7 @@ Integration tests cover the CLI, strict transitions and role authority,
 assignment capacity and concurrent reassignment, review deduplication and
 verdicts, force audits, real SQLite migrations, structured MCP errors, embedded
 templates, fake-herdr interactive lifecycle, event metadata and replay,
-recipient routing, headless workers/supervisor, and real Unix socket wakeups
+recipient routing and result/verdict notification coalescing, headless
+workers/supervisor, and real Unix socket wakeups
 with a 60-second poll interval. Real vibe compatibility validation remains a
 manual process outside the workflow-contract milestone.

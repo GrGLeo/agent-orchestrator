@@ -72,7 +72,21 @@ contract errors for rejected transitions.
 The watcher (`orch watch`) nudges recipients using the recorded event actor and
 origin; senders and orchestrator-initiated changes do not nudge the
 orchestrator itself. Status meanings remain `implemented` = code-complete,
-awaiting review, and `done` = reviewed and approved. When you see one:
+awaiting review, and `done` = reviewed and approved.
+
+Notification coalescing rules:
+
+- A result report provides details but does not cause a second inbox wake-up.
+  After an `implemented`/`blocked` status notification, read the inbox for the
+  report and acknowledge it.
+- A review verdict is routed once to the developer and orchestrator. Its later
+  reviewer status nudge is suppressed only when the verdict already exposed
+  that same status; a later real transition still notifies. Inspect
+  `orch task list` for the authoritative state instead of acting twice.
+- An inbox nudge is only a hint. If the inbox is already empty, check task state
+  rather than assuming new work or repeating a completed action.
+
+When you see one:
 
 - Read `orch task list` / `orch event list --task N` for context.
 - If the task is `implemented`, send it to review with MCP `request_review` or

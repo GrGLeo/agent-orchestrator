@@ -142,6 +142,21 @@ fn ensure_watch_event_column(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+fn ensure_receipt_status_column(conn: &Connection) -> Result<()> {
+    let present = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('notification_receipts') WHERE name = 'task_status'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if present == 0 {
+        conn.execute(
+            "ALTER TABLE notification_receipts ADD COLUMN task_status TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn init_db(path: &Path) -> Result<()> {
     let conn = connect(path)?;
     if tasks_needs_status_migration(&conn)? {
@@ -150,6 +165,7 @@ pub fn init_db(path: &Path) -> Result<()> {
     dedup_active_assignments(&conn)?;
     conn.execute_batch(SCHEMA)?;
     ensure_watch_event_column(&conn)?;
+    ensure_receipt_status_column(&conn)?;
     Ok(())
 }
 

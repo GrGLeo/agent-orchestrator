@@ -336,6 +336,9 @@ pub fn message_notification_recipients(
     if to_agent.is_empty() || from_agent == to_agent {
         return Vec::new();
     }
+    if message_type == "result" && to_agent == "orchestrator" {
+        return Vec::new();
+    }
     let mut recipients = vec![to_agent.to_string()];
     if message_type == "review.verdict"
         && to_agent != "orchestrator"
@@ -498,6 +501,7 @@ mod tests {
         assert_eq!(task_notification_recipient("orchestrator"), None);
         assert_eq!(task_notification_recipient("dev-1"), Some("orchestrator"));
         assert!(message_notification_recipients("question", "dev-1", "dev-1").is_empty());
+        assert!(message_notification_recipients("result", "dev-1", "orchestrator").is_empty());
         assert_eq!(
             message_notification_recipients("review.verdict", "rev-1", "dev-1"),
             vec!["dev-1".to_string(), "orchestrator".to_string()]

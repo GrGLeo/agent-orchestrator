@@ -15,7 +15,9 @@ in your first user message — substitute it for `<id>` below.
 - Post your verdict **before** changing status, addressed to the developer:
   `orch message send --from <id> --to dev-1 --type review.verdict --task N --body "Approved"`
   or `--body "Changes requested: ..."` with concrete, actionable findings.
-  The watcher routes the verdict to the developer and orchestrator.
+  The watcher routes the verdict to the developer and orchestrator. A status
+  event is not nudged again only when the delivered verdict already exposed
+  that same status.
 - When you approve, mark the task **done** (reviewed and approved):
   `orch task set-status --id N --status done --actor <id>`.
 - When you request changes, post the verdict and return the task to the dev:

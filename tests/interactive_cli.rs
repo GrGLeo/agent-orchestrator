@@ -624,6 +624,15 @@ fn review_verdict_routes_to_developer_and_orchestrator() {
     assert_eq!(nudged.len(), 2, "{result}");
     assert!(nudged.contains(&serde_json::json!("dev-1")));
     assert!(nudged.contains(&serde_json::json!("orchestrator")));
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM notification_receipts \
+             WHERE agent_id = 'orchestrator' AND message_id = \
+             (SELECT id FROM messages WHERE type = 'review.verdict' AND task_id = 1)"
+        ),
+        1
+    );
 }
 
 #[test]
@@ -778,4 +787,284 @@ fn invalid_spawn_force_fails_before_creating_a_tab() {
     assert!(std::fs::read_to_string(&env.fake.log)
         .unwrap()
         .contains("tab create"));
+}
+
+#[test]
+fn result_and_implemented_produce_one_orchestrator_wakeup() {
+    let env = Env::new();
+    env.create_task("Result notification");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "dev-1",
+        "--to",
+        "orchestrator",
+        "--type",
+        "result",
+        "--task",
+        "1",
+        "--body",
+        "Implementation complete",
+    ]));
+    env.watch_once(false);
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let task_nudges = log
+        .lines()
+        .filter(|line| {
+            line.starts_with(
+                "pane run w1:p1 :: [orch-watch] Task 1 changed: assigned -> implemented",
+            )
+        })
+        .count();
+    let inbox_nudges = log
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch]")
+                && line.contains("pending message(s)")
+        })
+        .count();
+    assert_eq!(task_nudges, 1, "{log}");
+    assert_eq!(inbox_nudges, 0, "{log}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'result' AND task_id = 1"
+        ),
+        "pending"
+    );
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM notification_receipts WHERE message_id = \
+             (SELECT id FROM messages WHERE type = 'result' AND task_id = 1)"
+        ),
+        0
+    );
+}
+
+#[test]
+fn verdict_and_review_status_produce_one_orchestrator_wakeup() {
+    let env = Env::new();
+    env.create_task("Verdict notification");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.watch_once(false);
+    let previous_log = std::fs::read_to_string(&env.fake.log).unwrap();
+
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    env.watch_once(false);
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let new_lines = &log[previous_log.len()..];
+    let verdict_nudges = new_lines
+        .lines()
+        .filter(|line| line.starts_with("pane run w1:p1 :: [orch-watch] Routed review.verdict"))
+        .count();
+    let status_nudges = new_lines
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: in_review -> done")
+        })
+        .count();
+    assert_eq!(verdict_nudges, 1, "{new_lines}");
+    assert_eq!(status_nudges, 0, "{new_lines}");
+}
+
+#[test]
+fn undelivered_verdict_falls_back_to_status_notification() {
+    let env = Env::new();
+    env.create_task("Verdict fallback");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.watch_once(false);
+    let previous_log = std::fs::read_to_string(&env.fake.log).unwrap();
+
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    let verdict_id = scalar_i64(
+        &env.db,
+        "SELECT id FROM messages WHERE type = 'review.verdict' AND task_id = 1",
+    );
+    run_ok(
+        env.cmd()
+            .args(["message", "ack", "--id", &verdict_id.to_string(), "--done"]),
+    );
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    env.watch_once(false);
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let new_lines = &log[previous_log.len()..];
+    let verdict_nudges = new_lines
+        .lines()
+        .filter(|line| line.starts_with("pane run w1:p1 :: [orch-watch] Routed review.verdict"))
+        .count();
+    let status_nudges = new_lines
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: in_review -> done")
+        })
+        .count();
+    assert_eq!(verdict_nudges, 0, "{new_lines}");
+    assert_eq!(status_nudges, 1, "{new_lines}");
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            &format!(
+                "SELECT COUNT(*) FROM notification_receipts \
+                 WHERE agent_id = 'orchestrator' AND message_id = {verdict_id}"
+            ),
+        ),
+        0
+    );
+}
+
+#[test]
+fn status_after_an_earlier_verdict_still_notifies() {
+    let env = Env::new();
+    env.create_task("Verdict delivery race");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    env.watch_once(false);
+    let previous_log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let verdict_id = scalar_i64(
+        &env.db,
+        "SELECT id FROM messages WHERE type = 'review.verdict' AND task_id = 1",
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            &format!(
+                "SELECT task_status FROM notification_receipts \
+                 WHERE agent_id = 'orchestrator' AND message_id = {verdict_id}"
+            ),
+        ),
+        "in_review"
+    );
+
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    env.watch_once(false);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    let new_lines = &log[previous_log.len()..];
+    let status_nudges = new_lines
+        .lines()
+        .filter(|line| {
+            line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: in_review -> done")
+        })
+        .count();
+    assert_eq!(status_nudges, 1, "{new_lines}");
 }

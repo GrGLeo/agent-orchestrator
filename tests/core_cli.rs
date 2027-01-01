@@ -755,7 +755,8 @@ fn init_deduplicates_legacy_assignments_and_adds_watch_event_ids() {
     let conn = rusqlite::Connection::open(&db).unwrap();
     conn.execute_batch(
         "DROP INDEX idx_messages_one_active_assign_per_task;\
-         ALTER TABLE task_watch_state DROP COLUMN last_event_id;",
+         ALTER TABLE task_watch_state DROP COLUMN last_event_id;\
+         ALTER TABLE notification_receipts DROP COLUMN task_status;",
     )
     .unwrap();
     for body in ["first", "second"] {
@@ -787,6 +788,13 @@ fn init_deduplicates_legacy_assignments_and_adds_watch_event_ids() {
         scalar_i64(
             &db,
             "SELECT COUNT(*) FROM pragma_table_info('task_watch_state') WHERE name = 'last_event_id'"
+        ),
+        1
+    );
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT COUNT(*) FROM pragma_table_info('notification_receipts') WHERE name = 'task_status'"
         ),
         1
     );

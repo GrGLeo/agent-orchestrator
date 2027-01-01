@@ -69,6 +69,14 @@ CREATE TABLE IF NOT EXISTS watch_state (
     last_nudge_at          TEXT
 );
 
+CREATE TABLE IF NOT EXISTS notification_receipts (
+    agent_id    TEXT NOT NULL REFERENCES agents(id),
+    message_id  INTEGER NOT NULL REFERENCES messages(id),
+    notified_at TEXT NOT NULL,
+    task_status TEXT,
+    PRIMARY KEY (agent_id, message_id)
+);
+
 CREATE TABLE IF NOT EXISTS task_watch_state (
     task_id       INTEGER PRIMARY KEY REFERENCES tasks(id),
     last_status   TEXT NOT NULL,

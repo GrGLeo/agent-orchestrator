@@ -19,6 +19,8 @@ in your first user message — substitute it for `<id>` below.
   The watcher notifies the orchestrator automatically on status changes.
   Also post a short result message for context:
   `orch message send --from <id> --to orchestrator --type result --task N --body "Summary of changes"`.
+  The status event is the orchestrator's wake-up; the result message supplies
+  details and does not emit a second notification.
 - If blocked, record the reason without using force:
   `orch task set-status --id N --status blocked --actor <id> --reason "..."`.
   You can also send a question:

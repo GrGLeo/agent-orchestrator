@@ -154,7 +154,8 @@ task through the allowed implementation path before requesting review.
 
 ### 4. Notifications derive from origin and recipient rules
 
-- Direct messages nudge only their recipient, never the sender.
+- Direct messages nudge only their recipient, never the sender, subject to the
+  task-notification coalescing rules below.
 - Task notifications are derived from a transactional event containing the
   actor and origin, not inferred solely from the watcher's previous snapshot.
 - Orchestrator-originated actions do not nudge the orchestrator itself.
@@ -164,6 +165,15 @@ task through the allowed implementation path before requesting review.
   orchestrator, a worker, or a developer wrote that status.
 - Review requests nudge the reviewer; review verdicts nudge the relevant
   developer and orchestrator according to the same recipient table.
+- Result reports addressed to the orchestrator remain pending in the inbox but
+  do not emit an independent wake-up. The associated `implemented` or `blocked`
+  status event is the canonical notification, and the orchestrator reads the
+  report for details after that wake-up.
+- Actual message deliveries are recorded in `notification_receipts`, including
+  the task status observed at delivery. When a verdict wake-up has already
+  exposed the same resulting status, its subsequent reviewer status event is
+  suppressed as a duplicate. If the verdict was not delivered, or the status
+  changes afterward, the status event still notifies as a distinct transition.
 - Event payloads reference stable task, message, assignment, and agent IDs, not
   pane IDs. The current pane is resolved at delivery time so stop/respawn does
   not invalidate an event.
@@ -177,9 +187,11 @@ natural-language prompts.
 ### 5. Delivery is at-least-once, consumption is idempotent
 
 A crash may cause an event or message to be delivered again. Stable event and
-idempotency IDs, active-assignment state, and conditional database updates must
-make retries safe. The watcher, workers, and agents must tolerate repeated
-delivery without repeating the work or emitting another logical notification.
+idempotency IDs, active-assignment state, notification receipts, and conditional
+database updates must make retries safe. The watcher, workers, and agents must
+tolerate repeated delivery without repeating the work or emitting another
+logical notification. High-water marks alone are not proof that a particular
+message was delivered; coalescing decisions use the per-message receipts.
 
 ## Implementation shape
 

@@ -8,6 +8,7 @@ mod model;
 mod watch;
 mod worker;
 mod workflow;
+mod workspace;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -19,7 +20,7 @@ use clap::{Args, Parser, Subcommand};
 use crate::core as orch_core;
 use agents::InteractiveOptions;
 use bus::send_wake;
-use db::{connect, init_db, DEFAULT_LEASE_SECONDS};
+use db::{connect, init_db, transaction_immediate, DEFAULT_LEASE_SECONDS};
 use watch::WatchOptions;
 
 #[derive(Parser)]
@@ -36,6 +37,13 @@ struct Cli {
         global = true
     )]
     db: PathBuf,
+    #[arg(
+        long,
+        env = "ORCH_WORKTREE_ROOT",
+        global = true,
+        help = "Root under which <repository>/task-<id> worktrees are created"
+    )]
+    worktree_root: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -62,6 +70,10 @@ enum Commands {
     Workspace {
         #[command(subcommand)]
         command: WorkspaceCommand,
+    },
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCommand,
     },
     Supervisor {
         #[command(subcommand)]
@@ -100,6 +112,9 @@ enum TaskCommand {
     SetStatus(SetStatusArgs),
     Requeue,
     RequestReview(ReviewArgs),
+    AddDependency(DependencyArgs),
+    SetBase(BaseArgs),
+    MarkMerged(MarkMergedArgs),
 }
 
 #[derive(Subcommand)]
@@ -120,6 +135,12 @@ enum EventCommand {
 #[derive(Subcommand)]
 enum WorkspaceCommand {
     Create(WorkspaceCreateArgs),
+}
+
+#[derive(Subcommand)]
+enum WorktreeCommand {
+    List,
+    Cleanup(WorktreeCleanupArgs),
 }
 
 #[derive(Subcommand)]
@@ -186,6 +207,10 @@ struct CreateTaskArgs {
     spec_file: Option<PathBuf>,
     #[arg(long)]
     gitlab_issue: Option<String>,
+    #[arg(long)]
+    base_commit: Option<String>,
+    #[arg(long = "depends-on", value_delimiter = ',')]
+    depends_on: Vec<i64>,
     #[arg(long, default_value = "orchestrator")]
     actor: String,
 }
@@ -232,6 +257,36 @@ struct ReviewArgs {
     force: bool,
     #[arg(long)]
     reason: Option<String>,
+}
+
+#[derive(Args)]
+struct DependencyArgs {
+    #[arg(long)]
+    id: i64,
+    #[arg(long = "depends-on")]
+    depends_on: i64,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
+}
+
+#[derive(Args)]
+struct BaseArgs {
+    #[arg(long)]
+    id: i64,
+    #[arg(long)]
+    commit: String,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
+}
+
+#[derive(Args)]
+struct MarkMergedArgs {
+    #[arg(long)]
+    id: i64,
+    #[arg(long)]
+    commit: Option<String>,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
 }
 
 #[derive(Args)]
@@ -290,6 +345,14 @@ struct WorkspaceCreateArgs {
     herdr_binary: String,
 }
 
+#[derive(Args)]
+struct WorktreeCleanupArgs {
+    #[arg(long)]
+    task: i64,
+    #[arg(long, default_value = "orchestrator")]
+    actor: String,
+}
+
 #[derive(Args, Clone)]
 struct InteractiveArgs {
     #[arg(long, default_value = "herdr")]
@@ -321,6 +384,7 @@ impl InteractiveArgs {
                 .clone()
                 .unwrap_or_else(agents::default_prompts_dir),
             auto_approve: self.auto_approve,
+            worktree_root: None,
         }
     }
 }
@@ -450,6 +514,9 @@ fn wake_source(command: &Commands) -> Option<&'static str> {
             TaskCommand::SetStatus(_) => Some("cli:task.set-status"),
             TaskCommand::Requeue => Some("cli:task.requeue"),
             TaskCommand::RequestReview(_) => Some("cli:task.request-review"),
+            TaskCommand::AddDependency(_) => Some("cli:task.add-dependency"),
+            TaskCommand::SetBase(_) => Some("cli:task.set-base"),
+            TaskCommand::MarkMerged(_) => Some("cli:task.mark-merged"),
             _ => None,
         },
         Commands::Message { command } => match command {
@@ -458,6 +525,10 @@ fn wake_source(command: &Commands) -> Option<&'static str> {
             _ => None,
         },
         Commands::Workspace { .. } => Some("cli:workspace.create"),
+        Commands::Worktree { command } => match command {
+            WorktreeCommand::Cleanup(_) => Some("cli:worktree.cleanup"),
+            WorktreeCommand::List => None,
+        },
         Commands::Up(_) => Some("cli:up"),
         Commands::Spawn(_) => Some("cli:spawn"),
         Commands::Worker { .. } => Some("cli:worker.run"),
@@ -466,7 +537,7 @@ fn wake_source(command: &Commands) -> Option<&'static str> {
     }
 }
 
-fn dispatch(db: &Path, command: &Commands) -> Result<()> {
+fn dispatch(db: &Path, worktree_root: Option<&Path>, command: &Commands) -> Result<()> {
     match command {
         Commands::Init => {
             init_db(db)?;
@@ -552,9 +623,13 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                 let conn = get_conn(db)?;
                 let task_id = orch_core::create_task(
                     &conn,
-                    &args.title,
-                    &spec,
-                    args.gitlab_issue.as_deref(),
+                    orch_core::TaskDraft {
+                        title: &args.title,
+                        spec: &spec,
+                        gitlab_issue: args.gitlab_issue.as_deref(),
+                        base_commit_override: args.base_commit.as_deref(),
+                        dependencies: &args.depends_on,
+                    },
                     &args.actor,
                     workflow::origin::CLI,
                 )?;
@@ -567,21 +642,42 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     println!("no tasks");
                 }
                 for task in tasks {
+                    let dependencies = orch_core::task_dependency_ids(&conn, task.id)?
+                        .iter()
+                        .map(i64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let dependency_text = if dependencies.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" deps=[{dependencies}]")
+                    };
+                    let merged_text = task
+                        .merged_commit
+                        .as_deref()
+                        .map(|commit| format!(" merged={commit}"))
+                        .unwrap_or_default();
                     println!(
-                        "[{}] {:<12} {} (assignee: {}, lease: {})",
+                        "[{}] {:<12} {} (assignee: {}, lease: {}){}{}",
                         task.id,
                         task.status,
                         task.title,
                         task.assignee.as_deref().unwrap_or("-"),
-                        task.lease_expires.as_deref().unwrap_or("-")
+                        task.lease_expires.as_deref().unwrap_or("-"),
+                        dependency_text,
+                        merged_text
                     );
                 }
             }
             TaskCommand::Claim(args) => {
                 let conn = get_conn(db)?;
-                if let Some(task) =
-                    orch_core::claim_task(&conn, &args.agent, &args.orchestrator, args.lease)?
-                {
+                if let Some(task) = orch_core::claim_task(
+                    &conn,
+                    &args.agent,
+                    &args.orchestrator,
+                    args.lease,
+                    worktree_root,
+                )? {
                     println!(
                         "claimed task {}: {} (lease {}s)",
                         task.id, task.title, args.lease
@@ -640,6 +736,52 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     );
                 }
             }
+            TaskCommand::AddDependency(args) => {
+                let conn = get_conn(db)?;
+                let added = orch_core::add_task_dependency(
+                    &conn,
+                    args.id,
+                    args.depends_on,
+                    &args.actor,
+                    workflow::origin::CLI,
+                )?;
+                if added {
+                    println!("task {} now depends on task {}", args.id, args.depends_on);
+                } else {
+                    println!(
+                        "dependency already exists: task {} depends on task {}",
+                        args.id, args.depends_on
+                    );
+                }
+            }
+            TaskCommand::SetBase(args) => {
+                let conn = get_conn(db)?;
+                let resolved = orch_core::set_task_base(
+                    &conn,
+                    args.id,
+                    &args.commit,
+                    &args.actor,
+                    workflow::origin::CLI,
+                )?;
+                println!("task {} base set to {}", args.id, resolved);
+            }
+            TaskCommand::MarkMerged(args) => {
+                let conn = get_conn(db)?;
+                let recorded = transaction_immediate(&conn, || {
+                    workspace::mark_task_merged(
+                        &conn,
+                        args.id,
+                        &args.actor,
+                        workflow::origin::CLI,
+                        args.commit.as_deref(),
+                    )
+                })?;
+                if recorded {
+                    println!("task {} merge recorded", args.id);
+                } else {
+                    println!("task {} merge already recorded (no-op)", args.id);
+                }
+            }
         },
         Commands::Message { command } => match command {
             MessageCommand::Send(args) => {
@@ -658,6 +800,7 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     args.force,
                     args.reason.as_deref(),
                     workflow::origin::CLI,
+                    worktree_root,
                 )?;
                 if outcome.duplicate {
                     println!(
@@ -752,18 +895,50 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                 args.cwd.display()
             );
         }
+        Commands::Worktree { command } => match command {
+            WorktreeCommand::List => {
+                let conn = get_conn(db)?;
+                let workspaces = workspace::list_task_workspaces(&conn)?;
+                if workspaces.is_empty() {
+                    println!("no task worktrees");
+                }
+                for workspace in workspaces {
+                    println!(
+                        "[{}] {} branch={} base={} head={} path={}",
+                        workspace.task_id,
+                        workspace.state,
+                        workspace.branch,
+                        workspace.base_commit,
+                        workspace.head_commit.as_deref().unwrap_or("-"),
+                        workspace.worktree_path
+                    );
+                }
+            }
+            WorktreeCommand::Cleanup(args) => {
+                let conn = get_conn(db)?;
+                let result = transaction_immediate(&conn, || {
+                    workspace::cleanup_task_workspace(
+                        &conn,
+                        args.task,
+                        &args.actor,
+                        workflow::origin::CLI,
+                        worktree_root,
+                    )
+                })?;
+                println!(
+                    "task {} worktree cleaned: {} (branch {} retained at {})",
+                    result.task_id, result.worktree_path, result.branch, result.head_commit
+                );
+            }
+        },
         Commands::Up(args) => {
             let cwd = args
                 .cwd
                 .clone()
                 .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-            let ids = agents::up(
-                db,
-                &cwd,
-                Some(&args.label),
-                args.focus,
-                &args.interactive.options(),
-            )?;
+            let mut options = args.interactive.options();
+            options.worktree_root = worktree_root.map(Path::to_path_buf);
+            let ids = agents::up(db, &cwd, Some(&args.label), args.focus, &options)?;
             println!(
                 "workspace {} ready; orchestrator starting in pane {}",
                 ids.workspace_id, ids.pane_id
@@ -771,6 +946,8 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
             println!("Attach to it with: herdr");
         }
         Commands::Spawn(args) => {
+            let mut options = args.interactive.options();
+            options.worktree_root = worktree_root.map(Path::to_path_buf);
             let result = agents::spawn_agent(
                 db,
                 &args.agent,
@@ -778,9 +955,10 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                 args.task,
                 args.prompt.as_deref(),
                 args.cwd.as_deref(),
+                worktree_root,
                 args.focus,
                 args.label.as_deref(),
-                &args.interactive.options(),
+                &options,
                 workflow::origin::CLI,
                 args.force,
                 args.reason.as_deref(),
@@ -796,6 +974,9 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     .map(|id| format!(" with task {id}"))
                     .unwrap_or_default()
             );
+            if let Some(path) = &result.worktree_path {
+                println!("task worktree: {path}");
+            }
         }
         Commands::Supervisor {
             command: SupervisorCommand::Run(args),
@@ -836,7 +1017,7 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
             );
         }
         Commands::Mcp { command } => match command {
-            McpCommand::Serve => mcp::serve(db)?,
+            McpCommand::Serve => mcp::serve(db, worktree_root)?,
             McpCommand::Install(args) => {
                 let config = args.config_file.clone().unwrap_or_else(|| {
                     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
@@ -883,7 +1064,7 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
 fn run() -> Result<()> {
     let cli = Cli::parse();
     let source = wake_source(&cli.command);
-    dispatch(&cli.db, &cli.command)?;
+    dispatch(&cli.db, cli.worktree_root.as_deref(), &cli.command)?;
     if let Some(source) = source {
         send_wake(&cli.db, source, None);
     }

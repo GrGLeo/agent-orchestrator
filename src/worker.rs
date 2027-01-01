@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
 use std::time::Duration;
@@ -17,6 +17,7 @@ use crate::db::{
 use crate::herdr::HerdrClient;
 use crate::model::{Message, Task};
 use crate::workflow::{self, TransitionAction};
+use crate::workspace;
 
 pub const RESULT_BODY_LIMIT: usize = 4000;
 pub const DEFAULT_WORKER_COMMAND: &str =
@@ -59,7 +60,9 @@ pub fn build_prompt(task: &Task, message: &Message) -> String {
         parts.extend(["Request:".into(), message.body.clone(), String::new()]);
     }
     parts.extend([
-        "Implement the task in the current workspace.".into(),
+        "Implement the task in the current task worktree.".into(),
+        "Commit all intended changes on the task branch and leave the worktree clean. Do not push."
+            .into(),
         "When done, summarize the changes you made and any open questions.".into(),
     ]);
     parts.join("\n")
@@ -116,13 +119,14 @@ pub fn run_worker(
         )
         .optional()?
         .ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
-    let workspace = workspace_by_agent(&conn, agent_id)?.ok_or_else(|| {
-        anyhow::anyhow!("no workspace for agent '{agent_id}'; run 'orch workspace create' first")
-    })?;
-    let cwd = Path::new(&workspace.cwd);
+    let task_workspace = workspace::require_task_workspace(&conn, task_id, agent_id)?;
+    let cwd = PathBuf::from(&task_workspace.worktree_path);
     heartbeat(&conn, agent_id, Some(task_id), lease_seconds, "busy")?;
 
-    let log_dir = cwd.join(".orch");
+    let log_dir = cwd
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("task-{task_id}-logs"));
     fs::create_dir_all(&log_dir)?;
     let log_path = log_dir.join(format!("task-{task_id}-message-{message_id}.log"));
     let prompt = build_prompt(&task, &message);
@@ -131,11 +135,11 @@ pub fn run_worker(
         .arg("-p")
         .arg(&prompt)
         .arg("--workdir")
-        .arg(cwd)
+        .arg(&cwd)
         .arg("--trust")
         .arg("--output")
         .arg("json")
-        .current_dir(cwd);
+        .current_dir(&cwd);
     if auto_approve {
         command.arg("--auto-approve");
     } else if supports_approval_policy(vibe_binary) {
@@ -268,6 +272,7 @@ pub fn supervisor_tick(
             )
         })?;
         let task_id = message.task_id.unwrap_or(0);
+        let task_workspace = workspace::require_task_workspace(&conn, task_id, agent_id)?;
         let claimed = transaction_immediate(&conn, || {
             ensure_agent_capacity(&conn, agent_id, task_id, "orchestrator")?;
             let claimed = conn
@@ -324,7 +329,10 @@ pub fn supervisor_tick(
                 agent_id,
                 "supervisor.launched",
                 Some(task_id),
-                &format!("message {} in pane {}", message.id, workspace.pane_id),
+                &format!(
+                    "message {} in pane {} (worktree {})",
+                    message.id, workspace.pane_id, task_workspace.worktree_path
+                ),
             )?;
             Ok(())
         })?;

@@ -7,7 +7,7 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{command, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
+use common::{command, git, init_git_repo, run_err, run_ok, scalar, scalar_i64, FakeHerdr};
 
 struct Env {
     _temp: tempfile::TempDir,
@@ -27,7 +27,7 @@ impl Env {
         let agents = temp.path().join("agents");
         let prompts = temp.path().join("prompts");
         let project = temp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
+        init_git_repo(&project);
         let sock = temp.path().join("bus.sock");
         let env = Self {
             _temp: temp,
@@ -92,6 +92,13 @@ impl Env {
         run_ok(self.cmd().args(["task", "create", "--title", title]));
     }
 
+    fn register(&self, agent: &str, role: &str) {
+        run_ok(
+            self.cmd()
+                .args(["agent", "register", "--id", agent, "--role", role]),
+        );
+    }
+
     fn watch_once(&self, auto_review: bool) -> String {
         let mut cmd = self.cmd();
         cmd.args(["watch", "--once", "--herdr-binary", self.fake.binary()]);
@@ -127,7 +134,7 @@ fn interactive_lifecycle_and_auto_review() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     env.watch_once(false);
     run_ok(env.cmd().args([
         "task",
@@ -200,8 +207,188 @@ fn interactive_lifecycle_and_auto_review() {
             &env.db,
             "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'"
         ),
-        "w1:t4"
+        "w1:t3"
     );
+}
+
+#[test]
+fn done_agents_stop_after_notifications_and_keep_their_worktree() {
+    let env = Env::new();
+    env.create_task("Short lived agents");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.spawn("rev-1", "reviewer", Some(1));
+    let worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+    let branch = scalar(
+        &env.db,
+        "SELECT branch FROM task_workspaces WHERE task_id = 1",
+    );
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    let nudged = result["nudged"].as_array().unwrap();
+    assert!(nudged.contains(&serde_json::json!("dev-1")), "{result}");
+    assert!(
+        nudged.contains(&serde_json::json!("orchestrator")),
+        "{result}"
+    );
+    let stopped = result["stopped_agents"].as_array().unwrap();
+    assert!(stopped.contains(&serde_json::json!("dev-1")), "{result}");
+    assert!(stopped.contains(&serde_json::json!("rev-1")), "{result}");
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM workspaces WHERE agent_id IN ('dev-1', 'rev-1')"
+        ),
+        0
+    );
+    assert_eq!(
+        scalar_i64(
+            &env.db,
+            "SELECT COUNT(*) FROM agents WHERE id IN ('dev-1', 'rev-1') AND status = 'stopped'"
+        ),
+        2
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT state FROM task_workspaces WHERE task_id = 1"
+        ),
+        "done"
+    );
+    assert!(std::path::Path::new(&worktree).is_dir());
+    git(
+        &env.project,
+        &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+    );
+    run_ok(env.cmd().args(["worktree", "cleanup", "--task", "1"]));
+    assert!(!std::path::Path::new(&worktree).exists());
+}
+
+#[test]
+fn respawn_replaces_the_old_tab_and_done_cleanup_skips_the_new_task() {
+    let env = Env::new();
+    env.create_task("First short task");
+    env.spawn("dev-1", "developer", Some(1));
+    env.register("rev-1", "reviewer");
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "rev-1",
+        "--to",
+        "dev-1",
+        "--type",
+        "review.verdict",
+        "--task",
+        "1",
+        "--body",
+        "Approved",
+    ]));
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "done",
+        "--actor",
+        "rev-1",
+    ]));
+    let old_tab = scalar(
+        &env.db,
+        "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'",
+    );
+    let old_worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+
+    env.create_task("Second short task");
+    env.spawn("dev-1", "developer", Some(2));
+    let new_tab = scalar(
+        &env.db,
+        "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'",
+    );
+    let new_worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 2",
+    );
+    assert_ne!(old_tab, new_tab);
+    assert_ne!(old_worktree, new_worktree);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(log.contains(&format!("tab close {old_tab}")), "{log}");
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    let stopped = result["stopped_agents"].as_array().unwrap();
+    assert!(!stopped.contains(&serde_json::json!("dev-1")), "{result}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT tab_id FROM workspaces WHERE agent_id = 'dev-1'"
+        ),
+        new_tab
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT cwd FROM workspaces WHERE agent_id = 'dev-1'"
+        ),
+        new_worktree
+    );
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM agents WHERE id = 'dev-1'"),
+        "idle"
+    );
+    assert!(std::path::Path::new(&old_worktree).is_dir());
+    assert!(std::path::Path::new(&new_worktree).is_dir());
 }
 
 #[test]
@@ -209,7 +396,7 @@ fn socket_wakeup_beats_long_poll_interval() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     let child = env
         .cmd()
         .args([
@@ -306,7 +493,6 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
     env.watch_once(false);
 
     run_ok(env.cmd().args([
@@ -319,9 +505,19 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
         "--actor",
         "dev-1",
     ]));
-    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    env.spawn("rev-1", "reviewer", Some(1));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT cwd FROM workspaces WHERE agent_id = 'rev-1'"
+        ),
+        scalar(
+            &env.db,
+            "SELECT worktree_path FROM task_workspaces WHERE task_id = 1"
+        )
+    );
     let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
-    assert_eq!(result["nudged"], serde_json::json!(["rev-1"]));
+    assert_eq!(result["nudged"], serde_json::json!([]));
     let log = std::fs::read_to_string(&env.fake.log).unwrap();
     assert!(
         !log.lines().any(|line| {
@@ -329,6 +525,171 @@ fn orchestrator_is_not_nudged_for_its_own_review_request() {
                 && line.contains("implemented -> in_review")
         }),
         "orchestrator was nudged about its own review request:\n{log}"
+    );
+}
+
+#[test]
+fn task_scoped_reviewer_launch_is_the_only_review_notification() {
+    let env = Env::new();
+    env.create_task("Review once");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+
+    env.spawn("reviewer-1", "reviewer", Some(1));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "ack"
+    );
+    assert!(scalar(
+        &env.db,
+        "SELECT payload_json FROM messages WHERE type = 'review.request'"
+    )
+    .contains("launch_prompt"));
+
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(!log.contains(
+        "pending message(s) in your orch inbox. Read them with: orch message inbox --agent reviewer-1"
+    ));
+    let base = scalar(
+        &env.db,
+        "SELECT base_commit FROM review_candidates WHERE task_id = 1",
+    );
+    let head = scalar(
+        &env.db,
+        "SELECT head_commit FROM review_candidates WHERE task_id = 1",
+    );
+    assert!(log.contains(&base), "launch prompt omitted base {base}");
+    assert!(log.contains(&head), "launch prompt omitted head {head}");
+}
+
+#[test]
+fn pending_review_upgraded_to_launch_does_not_emit_a_stale_nudge() {
+    let env = Env::new();
+    env.create_task("Review upgrade");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+    env.register("reviewer-1", "reviewer");
+    run_ok(env.cmd().args([
+        "task",
+        "request-review",
+        "--id",
+        "1",
+        "--reviewer",
+        "reviewer-1",
+    ]));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "pending"
+    );
+
+    env.spawn("reviewer-1", "reviewer", Some(1));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!([]), "{result}");
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "ack"
+    );
+    assert!(scalar(
+        &env.db,
+        "SELECT payload_json FROM messages WHERE type = 'review.request'"
+    )
+    .contains("launch_prompt"));
+}
+
+#[test]
+fn idle_reviewer_prompt_does_not_duplicate_the_manual_inbox_nudge() {
+    let env = Env::new();
+    env.create_task("Manual review");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+    let worktree = scalar(
+        &env.db,
+        "SELECT worktree_path FROM task_workspaces WHERE task_id = 1",
+    );
+    let mut spawn = env.cmd();
+    spawn.args([
+        "spawn",
+        "--agent",
+        "reviewer-1",
+        "--role",
+        "reviewer",
+        "--cwd",
+        &worktree,
+        "--herdr-binary",
+        env.fake.binary(),
+        "--agents-dir",
+        env.agents.to_str().unwrap(),
+        "--prompts-dir",
+        env.prompts.to_str().unwrap(),
+    ]);
+    run_ok(&mut spawn);
+    run_ok(env.cmd().args([
+        "task",
+        "request-review",
+        "--id",
+        "1",
+        "--reviewer",
+        "reviewer-1",
+    ]));
+
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!(["reviewer-1"]));
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "pending"
+    );
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert_eq!(
+        log.matches("orch message inbox --agent reviewer-1").count(),
+        1,
+        "inbox instruction was duplicated:\n{log}"
     );
 }
 
@@ -383,7 +744,7 @@ fn orchestrator_implemented_still_triggers_auto_review() {
     let env = Env::new();
     env.create_task("Implement login");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     env.watch_once(false);
     run_ok(env.cmd().args([
         "task",
@@ -604,7 +965,18 @@ fn review_verdict_routes_to_developer_and_orchestrator() {
     let env = Env::new();
     env.create_task("Verdict routing");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
     run_ok(env.cmd().args([
         "message",
         "send",
@@ -694,7 +1066,7 @@ fn reviewer_capacity_is_checked_and_auto_selection_skips_busy_reviewers() {
     let env = Env::new();
     env.create_task("First review");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",
@@ -726,7 +1098,7 @@ fn reviewer_capacity_is_checked_and_auto_selection_skips_busy_reviewers() {
         );
     assert!(error.contains("agent_capacity_conflict"), "{error}");
 
-    env.spawn("rev-2", "reviewer", None);
+    env.register("rev-2", "reviewer");
     run_ok(env.cmd().args(["task", "request-review", "--id", "2"]));
     assert_eq!(
         scalar(
@@ -861,7 +1233,7 @@ fn verdict_and_review_status_produce_one_orchestrator_wakeup() {
     let env = Env::new();
     env.create_task("Verdict notification");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",
@@ -923,7 +1295,7 @@ fn undelivered_verdict_falls_back_to_status_notification() {
     let env = Env::new();
     env.create_task("Verdict fallback");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",
@@ -1003,7 +1375,7 @@ fn status_after_an_earlier_verdict_still_notifies() {
     let env = Env::new();
     env.create_task("Verdict delivery race");
     env.spawn("dev-1", "developer", Some(1));
-    env.spawn("rev-1", "reviewer", None);
+    env.register("rev-1", "reviewer");
     run_ok(env.cmd().args([
         "task",
         "set-status",

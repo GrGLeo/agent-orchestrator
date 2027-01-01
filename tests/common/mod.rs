@@ -53,6 +53,46 @@ pub fn scalar_i64(db: &Path, query: &str) -> i64 {
         .unwrap()
 }
 
+pub fn git(repository: &Path, args: &[&str]) -> String {
+    ok(Command::new("git")
+        .arg("-C")
+        .arg(repository)
+        .args(args)
+        .output()
+        .expect("failed to run git"))
+}
+
+pub fn init_git_repo(repository: &Path) -> String {
+    std::fs::create_dir_all(repository).unwrap();
+    ok(Command::new("git")
+        .arg("init")
+        .arg("-b")
+        .arg("main")
+        .arg(repository)
+        .output()
+        .expect("failed to init git repository"));
+    git(repository, &["config", "user.name", "Orch Tests"]);
+    git(
+        repository,
+        &["config", "user.email", "orch-tests@example.invalid"],
+    );
+    std::fs::write(repository.join("README.md"), "test repository\n").unwrap();
+    git(repository, &["add", "README.md"]);
+    git(repository, &["commit", "-m", "Initial commit"]);
+    git(repository, &["rev-parse", "HEAD"]).trim().to_string()
+}
+
+pub fn register_primary_workspace(db: &Path, repository: &Path) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT INTO workspaces (agent_id, workspace_id, tab_id, pane_id, cwd) \
+         VALUES ('orchestrator', 'w1', 'w1:t1', 'w1:p1', ?) \
+         ON CONFLICT(agent_id) DO UPDATE SET cwd = excluded.cwd",
+        [repository.to_str().unwrap()],
+    )
+    .unwrap();
+}
+
 #[cfg(unix)]
 pub struct FakeHerdr {
     pub binary: PathBuf,

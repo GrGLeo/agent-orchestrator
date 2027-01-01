@@ -7,8 +7,9 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use crate::core::{
-    active_task_ids_for_agent, assign_task_in_tx, create_task, mark_task_seen, requeue_task_in_tx,
-    set_task_status_in_tx, AssignRequest, AssignmentDelivery,
+    active_task_ids_for_agent, assign_task_in_tx, create_task, ensure_agent_capacity,
+    mark_task_seen, request_review_with_delivery, requeue_task_in_tx, set_task_status_in_tx,
+    AssignRequest, AssignmentDelivery, ReviewDelivery, ReviewResult, TaskDraft,
 };
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
@@ -16,6 +17,7 @@ use crate::db::{
 };
 use crate::herdr::{HerdrClient, WorkspaceIds};
 use crate::workflow;
+use crate::workspace;
 
 pub const ROLES: &[&str] = &["orchestrator", "developer", "reviewer", "architect"];
 
@@ -57,6 +59,7 @@ pub struct InteractiveOptions {
     pub agents_dir: PathBuf,
     pub prompts_dir: PathBuf,
     pub auto_approve: bool,
+    pub worktree_root: Option<PathBuf>,
 }
 
 impl Default for InteractiveOptions {
@@ -68,6 +71,7 @@ impl Default for InteractiveOptions {
             agents_dir: default_agents_dir(),
             prompts_dir: default_prompts_dir(),
             auto_approve: false,
+            worktree_root: None,
         }
     }
 }
@@ -205,9 +209,15 @@ pub fn check_templates(agents_dir: &Path, prompts_dir: &Path, roles: &[&str]) ->
 
 pub fn build_initial_prompt(agent_id: &str, role: &str, task: Option<(i64, &str, &str)>) -> String {
     let Some((task_id, title, body)) = task else {
+        if role == "orchestrator" {
+            return format!(
+                "You are '{agent_id}', a {role} agent coordinated through the orch CLI. \
+                 Start by reading your inbox: orch message inbox --agent {agent_id}"
+            );
+        }
         return format!(
             "You are '{agent_id}', a {role} agent coordinated through the orch CLI. \
-             Start by reading your inbox: orch message inbox --agent {agent_id}"
+             Wait for the orchestrator to assign work; you will be notified when it arrives."
         );
     };
     let mut lines = vec![
@@ -217,16 +227,59 @@ pub fn build_initial_prompt(agent_id: &str, role: &str, task: Option<(i64, &str,
     if !body.is_empty() {
         lines.extend([String::new(), "Ticket:".into(), body.to_string()]);
     }
+    lines.push(String::new());
+    if role == "reviewer" {
+        lines.extend([
+            format!(
+                "Review task {task_id} in the current task worktree, shared with the developer. \
+                 Read the review request payload for the exact base and head commits. \
+                 Do not edit source files or commit while the task is in_review. \
+                 Inspect the diff and run tests, then post a review.verdict before changing status."
+            ),
+            format!("For review mail, check: orch message inbox --agent {agent_id}"),
+        ]);
+    } else {
+        lines.extend([
+            format!(
+                "Work on it in the current task worktree. Mark it in_progress when you start. \
+                 Commit all intended source and test changes on the task branch and ensure \
+                 'git status --porcelain' is clean before marking it implemented. Do not push. \
+                 When complete, run: orch task set-status --id {task_id} --status implemented \
+                 --actor {agent_id} and send a result message to the orchestrator. \
+                 'implemented' means code-complete and awaiting review; 'done' is only for approved work. \
+                 Transition rules are strict and developers cannot use --force."
+            ),
+            format!("For any other mail, check: orch message inbox --agent {agent_id}"),
+        ]);
+    }
+    lines.join("\n")
+}
+
+fn build_review_initial_prompt(
+    agent_id: &str,
+    task_id: i64,
+    title: &str,
+    body: &str,
+    review: &ReviewResult,
+) -> String {
+    let mut lines = vec![
+        format!("You are '{agent_id}', a reviewer agent coordinated through the orch CLI."),
+        format!("Task {task_id} ({title}) has been assigned to you for review."),
+    ];
+    if !body.is_empty() {
+        lines.extend([String::new(), "Ticket:".into(), body.to_string()]);
+    }
     lines.extend([
         String::new(),
+        "This launch prompt is your review assignment; no separate inbox notification is required.".into(),
+        format!("Worktree: {}", review.worktree_path),
+        format!("Base commit: {}", review.base_commit),
+        format!("Head commit: {}", review.head_commit),
         format!(
-            "Work on it in the current working directory. Mark it in_progress when you start. \
-             When the implementation is complete, run: \
-             orch task set-status --id {} --status implemented --actor {agent_id} \
-             and send a result message to the orchestrator. 'implemented' means \
-             code-complete and awaiting review; 'done' is only for approved work. \
-             Transition rules are strict and developers cannot use --force.",
-            task_id
+            "Review the exact candidate in the current task worktree, shared with the developer. \
+             Inspect 'git diff {}..{}' and run tests. Do not edit source files, commit, or leave \
+             the worktree dirty while the task is in_review. Post a review.verdict before changing status.",
+            review.base_commit, review.head_commit
         ),
         format!("For any other mail, check: orch message inbox --agent {agent_id}"),
     ]);
@@ -246,11 +299,17 @@ pub fn build_launch_command(
         None => default_bin_dir()?,
     };
     let db_path = absolute_path(db_path);
-    let env = format!(
+    let mut env = format!(
         "export ORCH_DB={}; export PATH={}:$PATH; ",
         shell_quote(&db_path.to_string_lossy()),
         shell_quote(&bin_dir.to_string_lossy())
     );
+    if let Some(root) = &options.worktree_root {
+        env.push_str(&format!(
+            "export ORCH_WORKTREE_ROOT={}; ",
+            shell_quote(&root.to_string_lossy())
+        ));
+    }
     let approval = if options.auto_approve {
         " --auto-approve"
     } else if role == "developer" && supports_approval_policy(&options.vibe_binary) {
@@ -432,6 +491,7 @@ pub struct SpawnResult {
     pub workspace_id: String,
     pub task_id: Option<i64>,
     pub assign_message_id: Option<i64>,
+    pub worktree_path: Option<String>,
 }
 
 fn validate_spawn_force(task_id: Option<i64>, force: bool, reason: Option<&str>) -> Result<()> {
@@ -479,6 +539,7 @@ pub fn spawn_agent(
     mut task_id: Option<i64>,
     prompt: Option<&str>,
     cwd: Option<&Path>,
+    worktree_root: Option<&Path>,
     focus: bool,
     label: Option<&str>,
     options: &InteractiveOptions,
@@ -529,29 +590,90 @@ pub fn spawn_agent(
                 .collect::<String>();
             task_id = Some(create_task(
                 &conn,
-                if title.is_empty() {
-                    "Untitled task"
-                } else {
-                    &title
+                TaskDraft {
+                    title: if title.is_empty() {
+                        "Untitled task"
+                    } else {
+                        &title
+                    },
+                    spec: prompt,
+                    gitlab_issue: None,
+                    base_commit_override: None,
+                    dependencies: &[],
                 },
-                prompt,
-                None,
                 "orchestrator",
                 origin,
             )?);
         }
     }
-    let pane_cwd = cwd
-        .map(Path::to_path_buf)
+    ensure_agent_capacity(&conn, agent_id, task_id.unwrap_or(0), "orchestrator")?;
+    if task_id.is_some() && cwd.is_some() {
+        bail!("--cwd cannot override a task worktree; use --worktree-root before assignment");
+    }
+    let mut task_title = None;
+    let mut task_body = None;
+    let mut task_workspace_path = None;
+    if let Some(id) = task_id {
+        let task = task_by_id(&conn, id)?.ok_or_else(|| anyhow::anyhow!("task {id} not found"))?;
+        task_title = Some(task.title.clone());
+        task_body = Some(prompt.map(str::to_string).unwrap_or_else(|| {
+            if !task.spec.is_empty() {
+                task.spec.clone()
+            } else {
+                task.title.clone()
+            }
+        }));
+        let task_workspace = if role == "reviewer" {
+            if !matches!(task.status.as_str(), "implemented" | "in_review") {
+                return Err(workflow::ContractError::new(
+                    "review_candidate_required",
+                    "reviewer spawn requires an implemented task or an active review",
+                    "orchestrator",
+                    Some(id),
+                    Some(&task.status),
+                    Some("in_review"),
+                )
+                .into());
+            }
+            workspace::require_task_workspace(&conn, id, "orchestrator")?
+        } else {
+            transaction_immediate(&conn, || {
+                workspace::ensure_task_workspace(
+                    &conn,
+                    &task,
+                    "orchestrator",
+                    origin,
+                    worktree_root,
+                )
+            })?
+        };
+        task_workspace_path = Some(task_workspace.worktree_path);
+    }
+    let pane_cwd = task_workspace_path
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(|| cwd.map(Path::to_path_buf))
         .unwrap_or_else(|| PathBuf::from(&orch_workspace.cwd));
+    if let Some(previous) = workspace_by_agent(&conn, agent_id)? {
+        client.tab_close(&previous.tab_id)?;
+        transaction(&conn, || {
+            conn.execute("DELETE FROM workspaces WHERE agent_id = ?", [agent_id])?;
+            log_event(
+                &conn,
+                "orchestrator",
+                "agent.tab_replaced",
+                task_id,
+                &format!("agent {agent_id} previous tab {} closed", previous.tab_id),
+            )?;
+            Ok(())
+        })?;
+    }
     let tab = client.tab_create(
         &orch_workspace.workspace_id,
         Some(&pane_cwd.to_string_lossy()),
         Some(label.unwrap_or(agent_id)),
         focus,
     )?;
-    let mut task_title = None;
-    let mut task_body = None;
     let mut assign_message_id = None;
     let assignment = transaction_immediate(&conn, || {
         upsert_workspace(
@@ -563,36 +685,29 @@ pub fn spawn_agent(
             &pane_cwd.to_string_lossy(),
         )?;
         if let Some(id) = task_id {
-            let task =
-                task_by_id(&conn, id)?.ok_or_else(|| anyhow::anyhow!("task {id} not found"))?;
-            task_title = Some(task.title.clone());
-            let body = prompt.map(str::to_string).unwrap_or_else(|| {
-                if !task.spec.is_empty() {
-                    task.spec.clone()
-                } else {
-                    task.title.clone()
-                }
-            });
-            task_body = Some(body.clone());
-            let thread = format!("task-{id}");
-            let outcome = assign_task_in_tx(
-                &conn,
-                &AssignRequest {
-                    task_id: id,
-                    agent_id,
-                    actor: "orchestrator",
-                    thread_id: &thread,
-                    body: &body,
-                    payload_json: "{}",
-                    idempotency_key: None,
-                    force,
-                    reason,
-                    origin,
-                    delivery: AssignmentDelivery::LaunchPrompt,
-                    lease_expires: None,
-                },
-            )?;
-            assign_message_id = Some(outcome.message_id);
+            if role != "reviewer" {
+                let body = task_body.as_deref().unwrap_or("");
+                let thread = format!("task-{id}");
+                let outcome = assign_task_in_tx(
+                    &conn,
+                    &AssignRequest {
+                        task_id: id,
+                        agent_id,
+                        actor: "orchestrator",
+                        thread_id: &thread,
+                        body,
+                        payload_json: "{}",
+                        idempotency_key: None,
+                        force,
+                        reason,
+                        origin,
+                        delivery: AssignmentDelivery::LaunchPrompt,
+                        lease_expires: None,
+                        worktree_root,
+                    },
+                )?;
+                assign_message_id = Some(outcome.message_id);
+            }
             mark_task_seen(&conn, id)?;
         }
         Ok(())
@@ -601,17 +716,53 @@ pub fn spawn_agent(
         let _ = client.tab_close(&tab.tab_id);
         return Err(error);
     }
-    let initial_prompt = build_initial_prompt(
-        agent_id,
-        role,
-        task_id.map(|id| {
-            (
+    let mut review_result = None;
+    if role == "reviewer" {
+        if let Some(id) = task_id {
+            match request_review_with_delivery(
+                &conn,
+                id,
+                Some(agent_id),
+                "orchestrator",
+                None,
+                origin,
+                ReviewDelivery::LaunchPrompt,
+                force,
+                reason,
+            ) {
+                Ok(result) => review_result = Some(result),
+                Err(error) => {
+                    let _ = client.tab_close(&tab.tab_id);
+                    let _ = transaction(&conn, || {
+                        conn.execute("DELETE FROM workspaces WHERE agent_id = ?", [agent_id])?;
+                        Ok(())
+                    });
+                    return Err(error);
+                }
+            }
+        }
+    }
+    let task_context = task_id.map(|id| {
+        (
+            id,
+            task_title.as_deref().unwrap_or(""),
+            task_body.as_deref().unwrap_or(""),
+        )
+    });
+    let initial_prompt = if role == "reviewer" {
+        match (task_id, review_result.as_ref()) {
+            (Some(id), Some(review)) => build_review_initial_prompt(
+                agent_id,
                 id,
                 task_title.as_deref().unwrap_or(""),
                 task_body.as_deref().unwrap_or(""),
-            )
-        }),
-    );
+                review,
+            ),
+            _ => build_initial_prompt(agent_id, role, task_context),
+        }
+    } else {
+        build_initial_prompt(agent_id, role, task_context)
+    };
     let command =
         build_launch_command(db_path, agent_id, role, &pane_cwd, &initial_prompt, options)?;
     client.pane_run(&tab.pane_id, &command)?;
@@ -623,6 +774,7 @@ pub fn spawn_agent(
         workspace_id: orch_workspace.workspace_id,
         task_id,
         assign_message_id,
+        worktree_path: task_workspace_path,
     })
 }
 
@@ -787,6 +939,7 @@ mod tests {
         let options = InteractiveOptions {
             vibe_binary: vibe.to_string_lossy().into_owned(),
             bin_dir: Some(temp.path().to_path_buf()),
+            worktree_root: Some(temp.path().join("worktrees")),
             ..InteractiveOptions::default()
         };
         let db = temp.path().join("orch.db");
@@ -801,6 +954,8 @@ mod tests {
         )
         .unwrap();
         assert!(developer.contains("--approval-policy accept-edits"));
+        assert!(developer.contains("export ORCH_WORKTREE_ROOT="));
+        assert!(developer.contains("worktrees"));
 
         let reviewer =
             build_launch_command(&db, "rev-1", "reviewer", temp.path(), "Review it", &options)

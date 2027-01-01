@@ -3,7 +3,9 @@ mod common;
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use common::{command, run_err, run_ok, scalar, scalar_i64};
+use common::{
+    command, init_git_repo, register_primary_workspace, run_err, run_ok, scalar, scalar_i64,
+};
 
 fn register(db: &std::path::Path, id: &str, role: &str) {
     run_ok(command(db).args(["agent", "register", "--id", id, "--role", role]));
@@ -17,6 +19,9 @@ fn task_message_review_flow() {
     register(&db, "orchestrator", "orchestrator");
     register(&db, "dev-1", "developer");
     register(&db, "rev-1", "reviewer");
+    let project = temp.path().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(&db, &project);
     run_ok(command(&db).args([
         "task",
         "create",
@@ -54,6 +59,18 @@ fn task_message_review_flow() {
         ),
         "rev-1"
     );
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT status FROM messages WHERE type = 'review.request'"
+        ),
+        "pending"
+    );
+    assert!(scalar(
+        &db,
+        "SELECT payload_json FROM messages WHERE type = 'review.request'"
+    )
+    .contains("inbox"));
     assert!(
         scalar_i64(
             &db,
@@ -108,6 +125,9 @@ fn idempotency_ack_and_lease_requeue() {
             .contains("done question")
     );
 
+    let project = temp.path().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(&db, &project);
     run_ok(command(&db).args(["task", "create", "--title", "Lease task"]));
     run_ok(command(&db).args(["task", "claim", "--agent", "dev-1"]));
     let conn = rusqlite::Connection::open(&db).unwrap();
@@ -199,8 +219,10 @@ fn mcp_stdio_initialize_tools_and_calls() {
         r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#,
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"MCP task"}}}"#,
-        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}"#,
-        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"set_task_status","arguments":{"task_id":1,"status":"implemented","actor":"orchestrator"}}}"#,
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"Dependent MCP task","depends_on":[1]}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"create_task","arguments":{"title":"Missing dependency","depends_on":[99]}}}"#,
+        r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_tasks","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"set_task_status","arguments":{"task_id":2,"status":"implemented","actor":"orchestrator"}}}"#,
     ];
     {
         let stdin = child.stdin.as_mut().unwrap();
@@ -219,30 +241,44 @@ fn mcp_stdio_initialize_tools_and_calls() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(responses.len(), 5);
+    assert_eq!(responses.len(), 7);
     assert_eq!(
         responses[0]["result"]["serverInfo"]["name"],
         "agent-orchestrator"
     );
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    let create_task = tools
+        .iter()
+        .find(|tool| tool["name"] == "create_task")
+        .unwrap();
     assert_eq!(
-        responses[1]["result"]["tools"].as_array().unwrap().len(),
-        10
+        create_task["inputSchema"]["properties"]["depends_on"]["type"],
+        "array"
     );
     assert_eq!(responses[2]["result"]["isError"], false);
-    assert!(responses[3]["result"]["content"][0]["text"]
+    assert_eq!(responses[3]["result"]["isError"], false);
+    assert_eq!(responses[4]["result"]["isError"], true);
+    assert_eq!(
+        responses[4]["result"]["data"]["code"],
+        "dependency_not_found"
+    );
+    assert!(responses[5]["result"]["content"][0]["text"]
         .as_str()
         .unwrap()
-        .contains("MCP task"));
-    assert_eq!(responses[4]["result"]["isError"], true);
-    assert_eq!(responses[4]["result"]["data"]["code"], "invalid_transition");
+        .contains("Dependent MCP task"));
+    assert_eq!(responses[6]["result"]["isError"], true);
+    assert_eq!(responses[6]["result"]["data"]["code"], "invalid_transition");
     let error: serde_json::Value = serde_json::from_str(
-        responses[4]["result"]["content"][0]["text"]
+        responses[6]["result"]["content"][0]["text"]
             .as_str()
             .unwrap(),
     )
     .unwrap();
     assert_eq!(error["code"], "invalid_transition");
-    assert_eq!(error["task_id"], 1);
+    assert_eq!(error["task_id"], 2);
+    assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM tasks"), 2);
+    assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM task_dependencies"), 1);
 }
 
 #[test]
@@ -273,8 +309,27 @@ fn init_migrates_legacy_status_constraint() {
         "Legacy"
     );
     assert_eq!(scalar(&db, "SELECT status FROM tasks WHERE id = 1"), "done");
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT COUNT(*) FROM pragma_table_info('tasks') \
+             WHERE name IN ('base_commit_override', 'merged_commit', 'merged_at')"
+        ),
+        3
+    );
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' \
+             AND name IN ('task_workspaces', 'review_candidates', 'task_dependencies')"
+        ),
+        3
+    );
     register(&db, "orchestrator", "orchestrator");
     register(&db, "dev-1", "developer");
+    let project = temp.path().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(&db, &project);
     run_ok(command(&db).args(["task", "create", "--title", "New task"]));
     run_ok(command(&db).args(["task", "claim", "--agent", "dev-1"]));
     run_ok(command(&db).args([
@@ -295,6 +350,21 @@ fn init_migrates_legacy_status_constraint() {
             .status
             .code()
             != Some(0)
+    );
+    run_ok(command(&db).args([
+        "task",
+        "create",
+        "--title",
+        "Dependent task",
+        "--depends-on",
+        "2",
+    ]));
+    assert_eq!(
+        scalar_i64(
+            &db,
+            "SELECT depends_on_task_id FROM task_dependencies WHERE task_id = 3"
+        ),
+        2
     );
 }
 
@@ -393,6 +463,9 @@ fn register_contract_agents(db: &std::path::Path) {
     ] {
         register(db, id, role);
     }
+    let project = db.parent().unwrap().join("project");
+    init_git_repo(&project);
+    register_primary_workspace(db, &project);
 }
 
 fn create_task(db: &std::path::Path, title: &str) {

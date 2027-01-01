@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::fs;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -10,9 +11,10 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use crate::agents;
 use crate::bus::{bind_listener, bus_socket_path, decode_outbox_row};
 use crate::core::{request_review, ReviewResult};
-use crate::db::{connect, init_db, log_event, now, task_by_id, transaction};
+use crate::db::{connect, init_db, log_event, now, task_by_id, transaction, workspace_by_agent};
 use crate::herdr::HerdrClient;
 use crate::model::Task;
 use crate::workflow;
@@ -57,6 +59,8 @@ pub struct WatchResult {
     pub reviews_requested: Vec<ReviewResult>,
     pub bus_events: usize,
     pub bus_errors: Vec<Value>,
+    pub stopped_agents: Vec<String>,
+    pub lifecycle_errors: Vec<Value>,
 }
 
 impl WatchResult {
@@ -67,6 +71,8 @@ impl WatchResult {
             || !self.reviews_requested.is_empty()
             || self.bus_events > 0
             || !self.bus_errors.is_empty()
+            || !self.stopped_agents.is_empty()
+            || !self.lifecycle_errors.is_empty()
     }
 }
 
@@ -672,6 +678,112 @@ fn process_outbox(
     Ok(outcome)
 }
 
+#[derive(Debug)]
+struct DoneAgentCandidate {
+    task_id: i64,
+    agent_id: String,
+    worktree_path: String,
+}
+
+fn done_agent_candidates(conn: &Connection) -> Result<Vec<DoneAgentCandidate>> {
+    let mut statement = conn.prepare(
+        "SELECT t.id, t.assignee, tw.worktree_path FROM tasks t \
+         JOIN task_workspaces tw ON tw.task_id = t.id \
+         WHERE t.status = 'done' ORDER BY t.id",
+    )?;
+    let tasks = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+
+    let mut candidates = Vec::new();
+    for (task_id, assignee, worktree_path) in tasks {
+        if let Some(agent_id) = assignee {
+            candidates.push(DoneAgentCandidate {
+                task_id,
+                agent_id,
+                worktree_path: worktree_path.clone(),
+            });
+        }
+        let reviewer = conn
+            .query_row(
+                "SELECT reviewer_id FROM review_candidates \
+                 WHERE task_id = ? AND state = 'approved' \
+                 ORDER BY review_message_id DESC LIMIT 1",
+                [task_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        if let Some(agent_id) = reviewer {
+            if !candidates.iter().any(|candidate: &DoneAgentCandidate| {
+                candidate.task_id == task_id && candidate.agent_id == agent_id
+            }) {
+                candidates.push(DoneAgentCandidate {
+                    task_id,
+                    agent_id,
+                    worktree_path,
+                });
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+fn stop_done_agents(
+    db_path: &Path,
+    client: &HerdrClient,
+    conn: &Connection,
+    options: &WatchOptions,
+) -> Result<(Vec<String>, Vec<Value>)> {
+    let candidates = done_agent_candidates(conn)?;
+    let mut stopped = Vec::new();
+    let mut errors = Vec::new();
+    for candidate in candidates {
+        if !options.allows(&candidate.agent_id) {
+            continue;
+        }
+        let Some(workspace) = workspace_by_agent(conn, &candidate.agent_id)? else {
+            continue;
+        };
+        let matches = match (
+            fs::canonicalize(&workspace.cwd),
+            fs::canonicalize(&candidate.worktree_path),
+        ) {
+            (Ok(actual), Ok(expected)) => actual == expected,
+            _ => false,
+        };
+        if !matches {
+            continue;
+        }
+        match agents::stop_agent(
+            db_path,
+            &candidate.agent_id,
+            client.binary(),
+            false,
+            workflow::origin::WATCH,
+            None,
+        ) {
+            Ok(_) => {
+                if !stopped.contains(&candidate.agent_id) {
+                    stopped.push(candidate.agent_id);
+                }
+            }
+            Err(error) => errors.push(json!({
+                "task_id": candidate.task_id,
+                "agent_id": candidate.agent_id,
+                "error": error.to_string(),
+            })),
+        }
+    }
+    Ok((stopped, errors))
+}
+
 pub fn watch_tick(
     db_path: &Path,
     client: &HerdrClient,
@@ -747,6 +859,7 @@ pub fn watch_tick(
     task_changes.extend(fallback_changes);
     let mut reviews = bus.reviews;
     reviews.extend(fallback_reviews);
+    let (stopped_agents, lifecycle_errors) = stop_done_agents(db_path, client, &conn, options)?;
     Ok(WatchResult {
         nudged,
         offline,
@@ -754,6 +867,8 @@ pub fn watch_tick(
         reviews_requested: reviews,
         bus_events: bus.processed,
         bus_errors: bus.errors,
+        stopped_agents,
+        lifecycle_errors,
     })
 }
 

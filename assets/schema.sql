@@ -16,8 +16,22 @@ CREATE TABLE IF NOT EXISTS tasks (
                   CHECK (status IN ('open', 'assigned', 'in_progress', 'implemented', 'in_review', 'done', 'blocked')),
     assignee      TEXT REFERENCES agents(id),
     lease_expires TEXT,
+    base_commit_override TEXT,
+    merged_commit TEXT,
+    merged_at     TEXT,
     created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+    task_id           INTEGER NOT NULL REFERENCES tasks(id),
+    depends_on_task_id INTEGER NOT NULL REFERENCES tasks(id),
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    PRIMARY KEY (task_id, depends_on_task_id),
+    CHECK (task_id != depends_on_task_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_task_dependencies_dependency
+ON task_dependencies (depends_on_task_id, task_id);
 
 CREATE TABLE IF NOT EXISTS messages (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,6 +76,31 @@ CREATE TABLE IF NOT EXISTS workspaces (
     cwd          TEXT NOT NULL,
     created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
+
+CREATE TABLE IF NOT EXISTS task_workspaces (
+    task_id      INTEGER PRIMARY KEY REFERENCES tasks(id),
+    worktree_path TEXT NOT NULL UNIQUE,
+    branch       TEXT NOT NULL UNIQUE,
+    base_commit  TEXT NOT NULL,
+    head_commit  TEXT,
+    state        TEXT NOT NULL,
+    created_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+    updated_at   TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE TABLE IF NOT EXISTS review_candidates (
+    review_message_id INTEGER PRIMARY KEY REFERENCES messages(id),
+    task_id           INTEGER NOT NULL REFERENCES tasks(id),
+    reviewer_id       TEXT NOT NULL REFERENCES agents(id),
+    base_commit       TEXT NOT NULL,
+    head_commit       TEXT NOT NULL,
+    forge_pull_request_ref TEXT,
+    state             TEXT NOT NULL,
+    created_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_review_candidates_task
+ON review_candidates (task_id, review_message_id);
 
 CREATE TABLE IF NOT EXISTS watch_state (
     agent_id               TEXT PRIMARY KEY REFERENCES agents(id),

@@ -9,7 +9,7 @@ use crate::agents::{self, default_agents_dir, default_prompts_dir, InteractiveOp
 use crate::bus::send_wake;
 use crate::core::{
     ack_message, create_task, list_messages, list_tasks, request_review, send_message,
-    set_task_status,
+    set_task_status, TaskDraft,
 };
 use crate::db::{absolute_path, connect, init_db};
 use crate::workflow::{self, ContractError};
@@ -38,7 +38,7 @@ pub fn tool_list() -> Value {
                 "prompt": string(), "label": string(), "focus": boolean(),
                 "auto_approve": boolean(), "herdr_binary": string(),
                 "vibe_binary": string(), "agents_dir": string(), "prompts_dir": string(),
-                "force": boolean(), "reason": string(),
+                "worktree_root": string(), "force": boolean(), "reason": string(),
             }), &["agent_id"]),
         }),
         json!({
@@ -54,6 +54,8 @@ pub fn tool_list() -> Value {
             "description": "Create a task in the shared queue",
             "inputSchema": object_schema(json!({
                 "title": string(), "spec": string(), "gitlab_issue": string(),
+                "base_commit": string(),
+                "depends_on": json!({"type": "array", "items": {"type": "integer"}}),
             }), &["title"]),
         }),
         json!({
@@ -133,9 +135,34 @@ fn optional_id(args: &Map<String, Value>, key: &str) -> Option<i64> {
     args.get(key).and_then(Value::as_i64)
 }
 
-pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Result<Value> {
+fn id_list_arg(args: &Map<String, Value>, key: &str) -> Result<Vec<i64>> {
+    let Some(value) = args.get(key) else {
+        return Ok(Vec::new());
+    };
+    let values = value
+        .as_array()
+        .ok_or_else(|| anyhow::anyhow!("argument '{key}' must be an array of integers"))?;
+    values
+        .iter()
+        .map(|value| {
+            value
+                .as_i64()
+                .ok_or_else(|| anyhow::anyhow!("argument '{key}' must be an array of integers"))
+        })
+        .collect()
+}
+
+pub fn call_tool(
+    db_path: &Path,
+    worktree_root: Option<&Path>,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Result<Value> {
     init_db(db_path)?;
     if name == "spawn_agent" {
+        let spawn_root = optional_string(args, "worktree_root")
+            .map(PathBuf::from)
+            .or_else(|| worktree_root.map(Path::to_path_buf));
         let options = InteractiveOptions {
             herdr_binary: optional_string(args, "herdr_binary")
                 .unwrap_or("herdr")
@@ -151,6 +178,7 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 .map(PathBuf::from)
                 .unwrap_or_else(default_prompts_dir),
             auto_approve: bool_arg(args, "auto_approve"),
+            worktree_root: spawn_root.clone(),
         };
         let result = agents::spawn_agent(
             db_path,
@@ -159,6 +187,7 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
             optional_id(args, "task_id"),
             optional_string(args, "prompt"),
             None,
+            spawn_root.as_deref(),
             bool_arg(args, "focus"),
             optional_string(args, "label"),
             &options,
@@ -185,11 +214,16 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
     let conn = connect(db_path)?;
     let result = match name {
         "create_task" => {
+            let dependencies = id_list_arg(args, "depends_on")?;
             let task_id = create_task(
                 &conn,
-                string_arg(args, "title")?,
-                optional_string(args, "spec").unwrap_or(""),
-                optional_string(args, "gitlab_issue"),
+                TaskDraft {
+                    title: string_arg(args, "title")?,
+                    spec: optional_string(args, "spec").unwrap_or(""),
+                    gitlab_issue: optional_string(args, "gitlab_issue"),
+                    base_commit_override: optional_string(args, "base_commit"),
+                    dependencies: &dependencies,
+                },
                 "orchestrator",
                 workflow::origin::MCP,
             )?;
@@ -209,6 +243,7 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 bool_arg(args, "force"),
                 optional_string(args, "reason"),
                 workflow::origin::MCP,
+                worktree_root,
             )?;
             serde_json::to_value(outcome)?
         }
@@ -288,7 +323,7 @@ fn tool_error(error: &anyhow::Error) -> (String, Option<Value>) {
     (error.to_string(), None)
 }
 
-pub fn serve(db_path: &Path) -> Result<()> {
+pub fn serve(db_path: &Path, worktree_root: Option<&Path>) -> Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
     for line in stdin.lock().lines() {
@@ -333,7 +368,7 @@ pub fn serve(db_path: &Path) -> Result<()> {
                 let name = request["params"]["name"].as_str().unwrap_or("");
                 let empty = Map::new();
                 let args = request["params"]["arguments"].as_object().unwrap_or(&empty);
-                match call_tool(db_path, name, args) {
+                match call_tool(db_path, worktree_root, name, args) {
                     Ok(value) => {
                         let text = match value {
                             Value::String(text) => text,

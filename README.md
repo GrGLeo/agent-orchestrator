@@ -225,10 +225,11 @@ No Python installation is needed after switching to the Rust binary.
   (accepted) defines strict assignment, transition, review, and notification
   rules with deterministic contract tests.
 - [ADR-0002: Task worktree isolation and a provider-neutral forge port](docs/adr/0002-workspace-isolation-and-forge-port.md)
-  (proposed) defines per-task Git branches/worktrees, frozen shared reviews
-  with exact head verification, provider CLI diffs with targeted raw-file
-  context, and a narrow forge boundary for `gh` now and `glab` later. Real vibe
-  validation remains manual and outside these milestones.
+  (accepted) defines per-task Git branches/worktrees, frozen shared reviews
+  with exact head verification, cleanup only on user request, and a read-only
+  forge boundary for `gh` now and `glab` later. Push, PR/MR creation, and merge
+  remain user-controlled. Real vibe validation remains manual and outside these
+  milestones.
 
 ## Development
 

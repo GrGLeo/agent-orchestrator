@@ -1,6 +1,6 @@
 # ADR-0002: Task worktree isolation and a provider-neutral forge port
 
-- Status: **Proposed — for discussion**
+- Status: **Accepted**
 - Date: 2027-01-01
 - Scope: parallel workspace isolation, then GitHub integration with a GitLab-ready boundary
 
@@ -50,8 +50,9 @@ it, but do not make worktree correctness depend on forge availability.
 
 ## Non-goals
 
-- Automatic merges, force-pushes, implicit remote publication, or writes to
-  protected branches.
+- Automated push, fork creation, PR/MR creation, merges, force-pushes, or
+  writes to protected branches in the first increment. The user controls remote
+  publication, PR/MR creation, and merge.
 - Public webhook ingress or a general-purpose CI system.
 - A distributed workflow engine.
 - A large abstraction covering every GitHub and GitLab feature.
@@ -70,9 +71,11 @@ it, but do not make worktree correctness depend on forge availability.
   expiry, and review. Agent identity must not be required to recover them.
 - ADR-0001 ownership and capacity rules still apply: one current assignee per
   task and one active task per agent.
-- A suggested branch format is `orch/task-<id>-<slug>`. The full base commit is
-  recorded when the branch is created; a branch name alone is not enough to
-  reproduce the starting point.
+- A suggested branch format is `orch/task-<id>-<slug>`. At first assignment,
+  record the repository default branch's full head SHA as `base_commit`, with an
+  explicit task-level override when needed. Create the branch from that recorded
+  commit; a moving branch name alone is not enough to reproduce the starting
+  point.
 
 Per-task identity is preferable to per-agent identity because reassignment and
 respawn must continue the same task history rather than fork it accidentally.
@@ -154,9 +157,9 @@ Before `implemented` can be routed to review:
   and resulting event.
 
 Uncommitted or untracked intended files block review with a structured error.
-The recommendation is that `--force` cannot bypass review-commit identity;
-an exceptional recovery may repair metadata, but must not make an unreviewed
-working-directory state appear to be an immutable commit.
+`--force` cannot bypass review-commit identity; an exceptional recovery may
+repair metadata, but must not make an unreviewed working-directory state appear
+to be an immutable commit.
 
 ### 6. Review shares a frozen task worktree
 
@@ -169,7 +172,7 @@ Entering `in_review` freezes that worktree at the recorded `head_commit`:
   more context is needed. The reviewer does not edit source files.
 - Review diffs come through the forge port's diff operation when a PR/MR exists,
   using the provider CLI's existing diff command. Local `git diff` is the
-  fallback before publication or when the provider is unavailable.
+  fallback before the user publishes a PR/MR or when the provider is unavailable.
 - Raw file reads are targeted to a path and the recorded head; bulk file dumps
   are not the default review input.
 - Before a verdict or approval is accepted, the implementation verifies that
@@ -192,20 +195,21 @@ the reviewer, verdict message, and exact approved commit.
   anything.
 - Idle agent tabs may be closed under ADR-0001 while Git state is retained.
 
-The recommended default is to **retain worktrees until explicit cleanup**.
-A future `orch worktree cleanup --task N` may remove clean task worktrees and
-any explicitly created snapshots after approval or merge. Cleanup must fail
-safely and preserve the path when uncommitted files, untracked files, or unique
+Worktrees are **retained until the user explicitly requests cleanup**. A future
+`orch worktree cleanup --task N` may remove clean task worktrees and any
+explicitly created snapshots after approval or merge. Cleanup must fail safely
+and preserve the path when uncommitted files, untracked files, or unique
 unmerged commits are present. Branch deletion is a separate, explicit operation.
 
 ### 8. Git safety rules
 
 - Never force-push or update a protected/base branch implicitly.
-- Never publish remotely by implication. Pushing requires an explicit, audited
-  operation and may update only the task branch, never the base branch.
-- Never automatically merge a task branch.
-- Never remove a dirty worktree or one containing unique unmerged commits
-  without explicit, audited confirmation.
+- The orchestrator does not push task branches, create forks, or create PRs/MRs
+  in the first increment. The user controls remote publication and may update
+  only the intended task branch, never the base branch.
+- Never automatically merge a task branch; the user controls merge.
+- Never remove a dirty worktree or one containing unique unmerged commits;
+  cleanup preserves them for user recovery.
 - Record actor, origin, reason, base/head commits, and cleanup outcome for
   exceptional Git operations.
 - Forge approval or merge status must not bypass ADR-0001 review requirements.
@@ -235,23 +239,24 @@ workflow transitions.
 
 ### 2. Narrow initial capability set
 
-The recommended first forge increment supports:
+The first forge increment is read-only apart from linking existing references
+to local tasks:
 
 - Reading an issue and linking it to a task.
-- Creating and reading a PR/MR from recorded task branch/base/head metadata.
+- Reading an existing PR/MR and linking its reference to a task.
 - Retrieving the PR/MR diff through the provider CLI's existing diff command.
 - Reading one raw file at an exact path and head SHA when more context is needed.
-- Adding review comments.
 - Reading CI and merge status.
 
-A local commit does not imply remote publication. An explicit operation such as
-`orch forge publish --task N` must push only the task branch to the configured
-remote before PR/MR creation. Issue and status reads require no push, and the
-publish operation records actor, origin, remote, branch, and head SHA.
+A local commit does not imply remote publication. The user controls pushing the
+task branch, creating the PR/MR, and merging it. Once the user has created a
+PR/MR, its reference can be linked to the task for reads and review diffs. The
+first increment has no `orch forge publish` operation and does not automate
+push, fork creation, PR/MR creation, review comments, or merge. Review comments
+require separate explicit confirmation before they are added to the port.
 
-Merge remains an explicit capability and is not automated in the first
-increment. Unsupported operations return a structured `unsupported_capability`
-error rather than silently doing nothing.
+Unsupported operations return a structured `unsupported_capability` error
+rather than silently doing nothing.
 
 ### 3. Adapters and command execution
 
@@ -265,8 +270,9 @@ error rather than silently doing nothing.
   process runner; tests use a fake runner with deterministic stdout, stderr,
   and exit codes.
 - Provider configuration explicitly selects the adapter, repository/project,
-  default base branch, and remote/fork mapping used for task-branch publication.
-  The workflow does not infer the provider from a URL or issue column name.
+  and default base branch. Remote/fork publication mapping is deferred to a
+  future user-driven flow. The workflow does not infer the provider from a URL
+  or issue column name.
 - Authentication remains with the installed CLI. Tokens, cookies, signed URLs,
   and credential output must not be stored in SQLite, events, or logs.
 
@@ -276,9 +282,10 @@ Forge errors include a stable code, provider, operation, and canonical reference
 Command output is parsed by the adapter and credentials are redacted before
 errors reach events or users.
 
-External creation operations use idempotency keys derived from stable task and
-operation identities. Retrying a PR/MR creation returns the existing canonical
-reference when possible instead of creating duplicates.
+Linking is idempotent: repeating a read/link operation for the same canonical
+issue or PR/MR reference reuses the existing local link instead of creating a
+duplicate. Creation idempotency is deferred until a future increment explicitly
+adds external creation capabilities.
 
 The local workflow contract remains authoritative for assignment, status, and
 review approval. Forge state is mirrored with actor/origin metadata; a CI or
@@ -303,14 +310,15 @@ mapping. A destructive column rename is not required for the first increment.
 4. Require clean committed review candidates and add frozen shared-worktree
    reviews with head and cleanliness verification.
 5. Update role prompts and CLI documentation for task worktrees, the review
-   freeze, provider diffs, targeted raw files, and explicit publication.
+   freeze, provider diffs, targeted raw files, user-managed publication, and
+   user-requested cleanup.
 6. Add explicit, safety-checked cleanup and lifecycle recovery tests.
 7. Prove parallel behavior in real temporary Git repositories: independent
    files, the same file on different branches, freeze-mutation detection,
    re-review after new commits, and cleanup refusal for dirty worktrees.
-8. Implement the canonical forge models, command-runner fake, explicit task-
-   branch publication, and `gh` adapter for the ratified capabilities,
-   including provider diffs and targeted raw-file reads.
+8. Implement the canonical forge models, command-runner fake, and read-only
+   `gh` adapter for the ratified capabilities, including existing PR/MR reads
+   and links, provider diffs, and targeted raw-file reads.
 9. Run the same forge contract suite against a future `glab` adapter. Live
    GitHub/GitLab validation remains manual and uses the user's own credentials.
 
@@ -325,41 +333,22 @@ workspace and forge code.
   it at the candidate head, with head and cleanliness verification before a
   verdict. Provider CLI diffs are the primary review input; targeted raw files
   are read only when more context is needed.
-
-## Open decisions for ratification
-
-### D3: Cleanup policy
-
-**Recommendation:** retain worktrees by default and require explicit,
-safety-checked cleanup after approval or merge. The alternative is automatic
-cleanup on `done`, which risks deleting unmerged or uncommitted work.
-
-### D4: Base-branch selection
-
-**Recommendation:** record the repository default branch's full head SHA at
-assignment, with an explicit task-level override. Reusing a moving branch name
-without recording its SHA would make reviews irreproducible.
-
-### D5: Review-candidate cleanliness
-
-**Recommendation:** require committed, clean review candidates and do not allow
-`--force` to bypass commit identity. If uncommitted reviews must be supported,
-they need a separately named snapshot mechanism rather than being treated as a
-commit review.
-
-### D6: Initial forge scope
-
-**Recommendation:** issue read/link, PR/MR create/read, provider diffs,
-targeted raw-file reads, review comments, and CI/merge-status read. Defer merge
-automation and approval synchronization until the adapter contract and manual
-live validation are proven.
-
-### D7: Remote and fork strategy
-
-**Recommendation:** publish task branches to `origin` only through an explicit
-operation, with fork/remote mapping configurable for repositories that require
-it. Do not push automatically on `implemented`, and never publish to the base
-branch. Defer automatic fork creation.
+- **R3:** retain worktrees until the user explicitly requests cleanup. Cleanup
+  must be safety-checked; stopping an agent or marking a task `done` does not
+  remove Git state.
+- **R4:** record the repository default branch's full head SHA at first
+  assignment, with an explicit task-level override. Create the task branch from
+  that immutable base commit.
+- **R5:** require a clean, committed review candidate. `--force` cannot bypass
+  commit identity or make an uncommitted working-directory state reviewable as
+  an immutable commit.
+- **R6:** the initial forge scope is issue read/link, existing PR/MR read/link,
+  provider diffs, targeted raw-file reads, and CI/merge-status reads.
+  Review comments require separate explicit confirmation; approval
+  synchronization and merge automation remain deferred.
+- **R7:** the user controls push, fork/remote selection, PR/MR creation, and
+  merge. The first increment automates none of them and never publishes to the
+  base branch.
 
 ## Success criteria
 
@@ -373,12 +362,13 @@ branch. Defer automatic fork creation.
   a new candidate is reviewed.
 - Review diffs come from the provider CLI when available; raw file reads are
   targeted to a path and exact head and used only for additional context.
-- Dirty or unique-commit worktrees are never removed implicitly.
 - Existing databases migrate additively and existing agent/pane mappings remain
   valid.
 - The same forge contract tests pass against fake `gh` and future fake `glab`
   runners without network access or stored credentials.
-- Remote publication occurs only through an explicit task-branch operation;
+- Worktrees are removed only after an explicit user cleanup request, and dirty
+  or unique-commit worktrees are preserved.
+- Remote publication, PR/MR creation, and merge remain under user control;
   base/protected branches are never updated implicitly.
 - No forge operation can bypass local review, capacity, or transition rules.
 
@@ -399,8 +389,11 @@ branch. Defer automatic fork creation.
 - **A lowest-common-denominator forge abstraction:** rejected. Capabilities and
   structured unsupported errors are safer than pretending all providers behave
   identically.
-- **Automatic merge or cleanup on `done`:** rejected by default because it can
-  destroy unreviewed or unmerged work and bypass human control.
+- **Automatic merge or cleanup on `done`:** rejected because it can destroy
+  unreviewed or unmerged work and bypass human control.
+- **Automated push and PR/MR creation in the first increment:** rejected under
+  R7. The user controls publication and forge writes; the initial adapter only
+  reads and links existing references.
 
 ## References
 

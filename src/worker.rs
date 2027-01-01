@@ -10,9 +10,13 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::agents::{shell_quote, supports_approval_policy};
-use crate::db::{connect, log_event, now, now_plus, transaction, workspace_by_agent};
+use crate::core::{ensure_agent_capacity, insert_message_in_tx, set_task_status_in_tx, NewMessage};
+use crate::db::{
+    connect, log_event, now, now_plus, transaction, transaction_immediate, workspace_by_agent,
+};
 use crate::herdr::HerdrClient;
 use crate::model::{Message, Task};
+use crate::workflow::{self, TransitionAction};
 
 pub const RESULT_BODY_LIMIT: usize = 4000;
 pub const DEFAULT_WORKER_COMMAND: &str =
@@ -170,27 +174,38 @@ pub fn run_worker(
     } else {
         "blocked"
     };
-    let result_id = transaction(&conn, || {
-        conn.execute(
-            "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body, payload_json) \
-             VALUES (?, ?, ?, ?, 'result', ?, ?)",
-            (
-                &message.thread_id,
-                task_id,
-                agent_id,
-                &message.from_agent,
-                &body,
-                json!({"exit_code": exit_code, "log": log_path.to_string_lossy()}).to_string(),
-            ),
+    let result_id = transaction_immediate(&conn, || {
+        set_task_status_in_tx(
+            &conn,
+            task_id,
+            status,
+            agent_id,
+            workflow::origin::WORKER,
+            false,
+            None,
+            TransitionAction::SetStatus,
         )?;
-        let result_id = conn.last_insert_rowid();
+        let payload =
+            json!({"exit_code": exit_code, "log": log_path.to_string_lossy()}).to_string();
+        let result_id = insert_message_in_tx(
+            &conn,
+            &NewMessage {
+                thread_id: &message.thread_id,
+                task_id: Some(task_id),
+                from_agent: agent_id,
+                to_agent: &message.from_agent,
+                message_type: "result",
+                body: &body,
+                payload_json: &payload,
+                status: "pending",
+                idempotency_key: None,
+                origin: workflow::origin::WORKER,
+                assignment_id: Some(message_id),
+            },
+        )?;
         conn.execute(
             "UPDATE messages SET status = 'done' WHERE id = ?",
             [message_id],
-        )?;
-        conn.execute(
-            "UPDATE tasks SET status = ? WHERE id = ?",
-            (status, task_id),
         )?;
         conn.execute(
             "INSERT INTO artifacts (task_id, kind, ref, created_by) VALUES (?, 'result', ?, ?)",
@@ -240,7 +255,7 @@ pub fn supervisor_tick(
     })?;
     let mut statement = conn.prepare(
         "SELECT * FROM messages WHERE to_agent = ? AND type = 'assign' \
-         AND status = 'pending' ORDER BY id",
+         AND status = 'pending' ORDER BY id LIMIT 1",
     )?;
     let pending = statement
         .query_map([agent_id], Message::from_row)?
@@ -253,7 +268,8 @@ pub fn supervisor_tick(
             )
         })?;
         let task_id = message.task_id.unwrap_or(0);
-        let claimed = transaction(&conn, || {
+        let claimed = transaction_immediate(&conn, || {
+            ensure_agent_capacity(&conn, agent_id, task_id, "orchestrator")?;
             let claimed = conn
                 .query_row(
                     "UPDATE messages SET status = 'ack' WHERE id = ? AND status = 'pending' RETURNING id",
@@ -262,9 +278,19 @@ pub fn supervisor_tick(
                 )
                 .optional()?;
             if claimed.is_some() {
+                set_task_status_in_tx(
+                    &conn,
+                    task_id,
+                    "in_progress",
+                    agent_id,
+                    workflow::origin::SUPERVISOR,
+                    false,
+                    None,
+                    TransitionAction::SetStatus,
+                )?;
                 conn.execute(
-                    "UPDATE tasks SET status = 'in_progress', assignee = ?, lease_expires = ? WHERE id = ?",
-                    (agent_id, now_plus(lease_seconds), task_id),
+                    "UPDATE tasks SET lease_expires = ? WHERE id = ?",
+                    (now_plus(lease_seconds), task_id),
                 )?;
             }
             Ok(claimed)

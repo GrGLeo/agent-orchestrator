@@ -7,6 +7,7 @@ mod mcp;
 mod model;
 mod watch;
 mod worker;
+mod workflow;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -103,7 +104,7 @@ enum TaskCommand {
 
 #[derive(Subcommand)]
 enum MessageCommand {
-    Send(SendMessageArgs),
+    Send(Box<SendMessageArgs>),
     Inbox(InboxArgs),
     Ack(AckArgs),
 }
@@ -155,6 +156,8 @@ struct StopArgs {
     agent: String,
     #[arg(long)]
     force: bool,
+    #[arg(long)]
+    reason: Option<String>,
     #[arg(long, default_value = "herdr")]
     herdr_binary: String,
 }
@@ -211,6 +214,10 @@ struct SetStatusArgs {
     status: String,
     #[arg(long, default_value = "orchestrator")]
     actor: String,
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    reason: Option<String>,
 }
 
 #[derive(Args)]
@@ -221,6 +228,10 @@ struct ReviewArgs {
     reviewer: Option<String>,
     #[arg(long)]
     body: Option<String>,
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    reason: Option<String>,
 }
 
 #[derive(Args)]
@@ -245,6 +256,8 @@ struct SendMessageArgs {
     idempotency_key: Option<String>,
     #[arg(long)]
     force: bool,
+    #[arg(long)]
+    reason: Option<String>,
 }
 
 #[derive(Args)]
@@ -340,6 +353,10 @@ struct SpawnArgs {
     cwd: Option<PathBuf>,
     #[arg(long)]
     focus: bool,
+    #[arg(long)]
+    force: bool,
+    #[arg(long)]
+    reason: Option<String>,
     #[command(flatten)]
     interactive: InteractiveArgs,
 }
@@ -490,7 +507,14 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                 }
             }
             AgentCommand::Stop(args) => {
-                let result = agents::stop_agent(db, &args.agent, &args.herdr_binary, args.force)?;
+                let result = agents::stop_agent(
+                    db,
+                    &args.agent,
+                    &args.herdr_binary,
+                    args.force,
+                    workflow::origin::CLI,
+                    args.reason.as_deref(),
+                )?;
                 println!(
                     "agent '{}' stopped (tab {} closed){}",
                     args.agent,
@@ -532,6 +556,7 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     &spec,
                     args.gitlab_issue.as_deref(),
                     &args.actor,
+                    workflow::origin::CLI,
                 )?;
                 println!("created task {task_id}: {}", args.title);
             }
@@ -567,12 +592,24 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
             }
             TaskCommand::SetStatus(args) => {
                 let conn = get_conn(db)?;
-                orch_core::set_task_status(&conn, args.id, &args.status, &args.actor)?;
-                println!("task {} -> {}", args.id, args.status);
+                let changed = orch_core::set_task_status(
+                    &conn,
+                    args.id,
+                    &args.status,
+                    &args.actor,
+                    workflow::origin::CLI,
+                    args.force,
+                    args.reason.as_deref(),
+                )?;
+                if changed {
+                    println!("task {} -> {}", args.id, args.status);
+                } else {
+                    println!("task {} already {} (no-op)", args.id, args.status);
+                }
             }
             TaskCommand::Requeue => {
                 let conn = get_conn(db)?;
-                let task_ids = orch_core::requeue_expired_tx(&conn)?;
+                let task_ids = orch_core::requeue_expired_tx(&conn, workflow::origin::CLI)?;
                 if task_ids.is_empty() {
                     println!("no expired tasks");
                 } else {
@@ -587,11 +624,21 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     args.reviewer.as_deref(),
                     "orchestrator",
                     args.body.as_deref(),
+                    workflow::origin::CLI,
+                    args.force,
+                    args.reason.as_deref(),
                 )?;
-                println!(
-                    "task {} -> in_review; review requested from {} (message {})",
-                    args.id, result.reviewer_id, result.message_id
-                );
+                if result.duplicate {
+                    println!(
+                        "duplicate suppressed: review request {} for task {} already exists with {}",
+                        result.message_id, args.id, result.reviewer_id
+                    );
+                } else {
+                    println!(
+                        "task {} -> in_review; review requested from {} (message {})",
+                        args.id, result.reviewer_id, result.message_id
+                    );
+                }
             }
         },
         Commands::Message { command } => match command {
@@ -609,6 +656,8 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                     &args.payload,
                     args.idempotency_key.as_deref(),
                     args.force,
+                    args.reason.as_deref(),
+                    workflow::origin::CLI,
                 )?;
                 if outcome.duplicate {
                     println!(
@@ -732,6 +781,9 @@ fn dispatch(db: &Path, command: &Commands) -> Result<()> {
                 args.focus,
                 args.label.as_deref(),
                 &args.interactive.options(),
+                workflow::origin::CLI,
+                args.force,
+                args.reason.as_deref(),
             )?;
             println!(
                 "agent '{}' ({}) started in tab {} (pane {}){}",

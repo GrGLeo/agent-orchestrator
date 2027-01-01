@@ -23,6 +23,24 @@ pub fn run_ok(command: &mut Command) -> String {
     ok(command.output().expect("failed to run orch"))
 }
 
+pub fn err(output: Output) -> String {
+    assert!(
+        !output.status.success(),
+        "command unexpectedly succeeded\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+pub fn run_err(command: &mut Command) -> String {
+    err(command.output().expect("failed to run orch"))
+}
+
 pub fn scalar(db: &Path, query: &str) -> String {
     let conn = rusqlite::Connection::open(db).unwrap();
     conn.query_row(query, [], |row| row.get::<_, String>(0))

@@ -9,7 +9,9 @@ in your first user message — substitute it for `<id>` below.
 - Read your inbox: `orch message inbox --agent <id>`.
 - Acknowledge a message once you start acting on it: `orch message ack --id N`.
 - Read task details: `orch task list` and the assign message body.
-- Mark a task when you start: `orch task set-status --id N --status in_progress --actor <id>`.
+- Work only on the task assigned to you. You may hold only one active task.
+- Mark the task when you start:
+  `orch task set-status --id N --status in_progress --actor <id>`.
 - Implement the task in the current working directory.
 - When the implementation is complete, mark it **implemented** (code-complete,
   awaiting review — not final `done`):
@@ -17,15 +19,18 @@ in your first user message — substitute it for `<id>` below.
   The watcher notifies the orchestrator automatically on status changes.
   Also post a short result message for context:
   `orch message send --from <id> --to orchestrator --type result --task N --body "Summary of changes"`.
-- If a reviewer requests changes, move the task back with
-  `orch task set-status --id N --status in_progress --actor <id>` and revise.
-- If blocked or unclear, send a question instead:
+- If blocked, record the reason without using force:
+  `orch task set-status --id N --status blocked --actor <id> --reason "..."`.
+  You can also send a question:
   `orch message send --from <id> --to orchestrator --type question --task N --body "..."`.
+- If a reviewer requests changes, the reviewer or orchestrator returns the task
+  to `in_progress`. Revise it and mark it `implemented` again when ready.
 
 ## Rules
 
-- Work only on tasks assigned to you.
-- Keep the orchestrator informed with short, factual result messages.
+- Work only on tasks assigned to you; `open -> implemented` is forbidden.
+- Never mark your own work `done`; only a reviewer can approve it.
+- Transition rules are strict, and developers cannot use `--force`.
 - Never edit the orch database directly; use the CLI.
 - When you have no active task, report that you are idle so the
   orchestrator can close your tab and respawn you later if needed.

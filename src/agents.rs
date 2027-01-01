@@ -5,14 +5,17 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
-use serde_json::json;
 
-use crate::core::{active_assign, create_task, mark_task_seen};
+use crate::core::{
+    active_task_ids_for_agent, assign_task_in_tx, create_task, mark_task_seen, requeue_task_in_tx,
+    set_task_status_in_tx, AssignRequest, AssignmentDelivery,
+};
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
-    transaction, upsert_workspace, workspace_by_agent,
+    transaction, transaction_immediate, upsert_workspace, workspace_by_agent,
 };
 use crate::herdr::{HerdrClient, WorkspaceIds};
+use crate::workflow;
 
 pub const ROLES: &[&str] = &["orchestrator", "developer", "reviewer", "architect"];
 
@@ -217,10 +220,12 @@ pub fn build_initial_prompt(agent_id: &str, role: &str, task: Option<(i64, &str,
     lines.extend([
         String::new(),
         format!(
-            "Work on it in the current working directory. When the implementation is complete, run: \
+            "Work on it in the current working directory. Mark it in_progress when you start. \
+             When the implementation is complete, run: \
              orch task set-status --id {} --status implemented --actor {agent_id} \
              and send a result message to the orchestrator. 'implemented' means \
-             code-complete and awaiting review; 'done' is only for approved work.",
+             code-complete and awaiting review; 'done' is only for approved work. \
+             Transition rules are strict and developers cannot use --force.",
             task_id
         ),
         format!("For any other mail, check: orch message inbox --agent {agent_id}"),
@@ -429,6 +434,43 @@ pub struct SpawnResult {
     pub assign_message_id: Option<i64>,
 }
 
+fn validate_spawn_force(task_id: Option<i64>, force: bool, reason: Option<&str>) -> Result<()> {
+    if task_id.is_none() && (force || reason.is_some()) {
+        return Err(workflow::ContractError::new(
+            "force_not_supported",
+            "spawn --force and --reason require --task",
+            "orchestrator",
+            None,
+            None,
+            Some("spawn"),
+        )
+        .into());
+    }
+    if force && reason.map(str::trim).unwrap_or("").is_empty() {
+        return Err(workflow::ContractError::new(
+            "force_reason_required",
+            "--force requires a non-empty --reason",
+            "orchestrator",
+            task_id,
+            None,
+            Some("assigned"),
+        )
+        .into());
+    }
+    if !force && reason.is_some() {
+        return Err(workflow::ContractError::new(
+            "reason_requires_force",
+            "--reason is only valid together with --force",
+            "orchestrator",
+            task_id,
+            None,
+            Some("assigned"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_agent(
     db_path: &Path,
@@ -440,6 +482,9 @@ pub fn spawn_agent(
     focus: bool,
     label: Option<&str>,
     options: &InteractiveOptions,
+    origin: &str,
+    force: bool,
+    reason: Option<&str>,
 ) -> Result<SpawnResult> {
     if !ROLES.contains(&role) {
         bail!("unknown role '{role}'; expected one of {ROLES:?}");
@@ -447,6 +492,7 @@ pub fn spawn_agent(
     if role == "orchestrator" {
         bail!("the orchestrator is started with 'orch up'");
     }
+    validate_spawn_force(task_id, force, reason)?;
     check_templates(&options.agents_dir, &options.prompts_dir, &[role])?;
     init_db(db_path)?;
     let client = HerdrClient::new(&options.herdr_binary);
@@ -491,6 +537,7 @@ pub fn spawn_agent(
                 prompt,
                 None,
                 "orchestrator",
+                origin,
             )?);
         }
     }
@@ -506,7 +553,7 @@ pub fn spawn_agent(
     let mut task_title = None;
     let mut task_body = None;
     let mut assign_message_id = None;
-    transaction(&conn, || {
+    let assignment = transaction_immediate(&conn, || {
         upsert_workspace(
             &conn,
             agent_id,
@@ -527,50 +574,33 @@ pub fn spawn_agent(
                 }
             });
             task_body = Some(body.clone());
-            if let Some(existing) = active_assign(&conn, id, agent_id)? {
-                conn.execute(
-                    "UPDATE messages SET status = 'done' WHERE task_id = ? AND to_agent = ? \
-                     AND type = 'assign' AND status IN ('pending', 'ack') AND id != ?",
-                    (id, agent_id, existing.id),
-                )?;
-                conn.execute(
-                    "UPDATE messages SET status = 'ack', body = ?, payload_json = ? WHERE id = ?",
-                    (
-                        &body,
-                        json!({"delivery": "launch_prompt"}).to_string(),
-                        existing.id,
-                    ),
-                )?;
-                assign_message_id = Some(existing.id);
-            } else {
-                conn.execute(
-                    "INSERT INTO messages (thread_id, task_id, from_agent, to_agent, type, body, status, payload_json) \
-                     VALUES (?, ?, 'orchestrator', ?, 'assign', ?, 'ack', ?)",
-                    (
-                        format!("task-{id}"),
-                        id,
-                        agent_id,
-                        &body,
-                        json!({"delivery": "launch_prompt"}).to_string(),
-                    ),
-                )?;
-                assign_message_id = Some(conn.last_insert_rowid());
-            }
-            conn.execute("UPDATE tasks SET assignee = ? WHERE id = ?", (agent_id, id))?;
-            log_event(
+            let thread = format!("task-{id}");
+            let outcome = assign_task_in_tx(
                 &conn,
-                agent_id,
-                "task.assigned",
-                Some(id),
-                &format!(
-                    "message {} (delivered in launch prompt)",
-                    assign_message_id.unwrap()
-                ),
+                &AssignRequest {
+                    task_id: id,
+                    agent_id,
+                    actor: "orchestrator",
+                    thread_id: &thread,
+                    body: &body,
+                    payload_json: "{}",
+                    idempotency_key: None,
+                    force,
+                    reason,
+                    origin,
+                    delivery: AssignmentDelivery::LaunchPrompt,
+                    lease_expires: None,
+                },
             )?;
+            assign_message_id = Some(outcome.message_id);
             mark_task_seen(&conn, id)?;
         }
         Ok(())
-    })?;
+    });
+    if let Err(error) = assignment {
+        let _ = client.tab_close(&tab.tab_id);
+        return Err(error);
+    }
     let initial_prompt = build_initial_prompt(
         agent_id,
         role,
@@ -604,15 +634,44 @@ pub struct StopResult {
     pub requeued_tasks: Vec<i64>,
 }
 
+fn validate_stop_force(force: bool, reason: Option<&str>) -> Result<()> {
+    if force && reason.map(str::trim).unwrap_or("").is_empty() {
+        return Err(workflow::ContractError::new(
+            "force_reason_required",
+            "--force requires a non-empty --reason",
+            "orchestrator",
+            None,
+            Some("active"),
+            Some("stopped"),
+        )
+        .into());
+    }
+    if !force && reason.is_some() {
+        return Err(workflow::ContractError::new(
+            "reason_requires_force",
+            "--reason is only valid together with --force",
+            "orchestrator",
+            None,
+            Some("active"),
+            Some("stopped"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
 pub fn stop_agent(
     db_path: &Path,
     agent_id: &str,
     herdr_binary: &str,
     force: bool,
+    origin: &str,
+    reason: Option<&str>,
 ) -> Result<StopResult> {
     if agent_id == "orchestrator" {
         bail!("the orchestrator tab is not stopped with this command; close its workspace from herdr instead");
     }
+    validate_stop_force(force, reason)?;
     init_db(db_path)?;
     let conn = connect(db_path)?;
     if agent_by_id(&conn, agent_id)?.is_none() {
@@ -620,40 +679,49 @@ pub fn stop_agent(
     }
     let workspace = workspace_by_agent(&conn, agent_id)?
         .ok_or_else(|| anyhow::anyhow!("agent '{agent_id}' has no open tab (already stopped?)"))?;
-    let mut statement = conn.prepare(
-        "SELECT id FROM tasks WHERE assignee = ? AND status IN ('assigned', 'in_progress') ORDER BY id",
-    )?;
-    let active = statement
-        .query_map([agent_id], |row| row.get::<_, i64>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let active = active_task_ids_for_agent(&conn, agent_id)?;
     if !active.is_empty() && !force {
-        bail!("agent '{agent_id}' has active tasks {active:?}; stop anyway and requeue them with --force");
+        return Err(workflow::ContractError::new(
+            "agent_capacity_conflict",
+            format!("agent '{agent_id}' has active tasks {active:?}; stop anyway and requeue them with --force and --reason"),
+            "orchestrator",
+            None,
+            Some("active"),
+            Some("stopped"),
+        )
+        .into());
     }
     if let Err(error) = HerdrClient::new(herdr_binary).tab_close(&workspace.tab_id) {
         if !force {
             return Err(error);
         }
     }
-    transaction(&conn, || {
+    transaction_immediate(&conn, || {
         for task_id in &active {
-            if force {
-                conn.execute(
-                    "UPDATE tasks SET status = 'open', assignee = NULL, lease_expires = NULL WHERE id = ?",
-                    [task_id],
-                )?;
-                log_event(
+            let Some(task) = task_by_id(&conn, *task_id)? else {
+                continue;
+            };
+            if task.assignee.as_deref() == Some(agent_id) {
+                requeue_task_in_tx(&conn, *task_id, "orchestrator", origin, true, reason)?;
+            } else if task.status == "in_review" {
+                set_task_status_in_tx(
                     &conn,
-                    agent_id,
-                    "task.requeued",
-                    Some(*task_id),
-                    &format!("agent {agent_id} stopped"),
+                    *task_id,
+                    "implemented",
+                    "orchestrator",
+                    origin,
+                    true,
+                    reason,
+                    workflow::TransitionAction::SetStatus,
+                )?;
+            } else {
+                conn.execute(
+                    "UPDATE messages SET status = 'done' WHERE task_id = ? AND to_agent = ? \
+                     AND type = 'assign' AND status IN ('pending', 'ack')",
+                    (task_id, agent_id),
                 )?;
             }
         }
-        conn.execute(
-            "UPDATE tasks SET assignee = NULL WHERE assignee = ? AND status = 'open'",
-            [agent_id],
-        )?;
         conn.execute(
             "UPDATE agents SET status = 'stopped' WHERE id = ?",
             [agent_id],
@@ -661,10 +729,10 @@ pub fn stop_agent(
         conn.execute("DELETE FROM workspaces WHERE agent_id = ?", [agent_id])?;
         log_event(
             &conn,
-            agent_id,
+            "orchestrator",
             "agent.stopped",
             None,
-            &format!("tab {} closed", workspace.tab_id),
+            &format!("agent {agent_id} tab {} closed", workspace.tab_id),
         )?;
         Ok(())
     })?;

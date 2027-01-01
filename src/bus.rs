@@ -9,7 +9,63 @@ use sha2::{Digest, Sha256};
 use crate::db::now;
 
 pub const BUS_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 1;
 
+pub fn annotate_outbox_event(
+    conn: &rusqlite::Connection,
+    event_id: i64,
+    actor: &str,
+    origin: &str,
+    assignment_id: Option<i64>,
+) -> Result<()> {
+    let payload_json = conn.query_row(
+        "SELECT payload_json FROM outbox WHERE id = ?",
+        [event_id],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut event = serde_json::from_str::<Value>(&payload_json)
+        .with_context(|| format!("invalid outbox JSON at id {event_id}"))?;
+    let object = event
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("outbox event {event_id} is not a JSON object"))?;
+    let occurred_at = object.get("ts").cloned().unwrap_or_else(|| json!(now()));
+    let data = object.get("data").cloned().unwrap_or_else(|| json!({}));
+    object.insert("schema_version".into(), json!(SCHEMA_VERSION));
+    object.insert("event_id".into(), json!(event_id));
+    object.insert("actor".into(), json!(actor));
+    object.insert("origin".into(), json!(origin));
+    object.insert("occurred_at".into(), occurred_at);
+    if let Some(assignment_id) = assignment_id {
+        object.insert("assignment_id".into(), json!(assignment_id));
+    }
+    for key in ["from", "to"] {
+        if let Some(value) = data.get(key) {
+            object.insert(key.into(), value.clone());
+        }
+    }
+    conn.execute(
+        "UPDATE outbox SET payload_json = ? WHERE id = ?",
+        (Value::Object(object.clone()).to_string(), event_id),
+    )?;
+    Ok(())
+}
+
+pub fn annotate_last_outbox(
+    conn: &rusqlite::Connection,
+    actor: &str,
+    origin: &str,
+    assignment_id: Option<i64>,
+) -> Result<i64> {
+    let event_id = conn
+        .query_row("SELECT MAX(id) FROM outbox", [], |row| {
+            row.get::<_, Option<i64>>(0)
+        })?
+        .ok_or_else(|| anyhow::anyhow!("no outbox event to annotate"))?;
+    annotate_outbox_event(conn, event_id, actor, origin, assignment_id)?;
+    Ok(event_id)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn emit_event(
     conn: &rusqlite::Connection,
     event_type: &str,
@@ -17,6 +73,8 @@ pub fn emit_event(
     data: Value,
     task_id: Option<i64>,
     thread_id: Option<&str>,
+    origin: &str,
+    assignment_id: Option<i64>,
 ) -> Result<i64> {
     let mut payload = Map::new();
     payload.insert("v".into(), json!(BUS_VERSION));
@@ -34,7 +92,9 @@ pub fn emit_event(
         "INSERT INTO outbox (event_type, payload_json) VALUES (?, ?)",
         (event_type, Value::Object(payload).to_string()),
     )?;
-    Ok(conn.last_insert_rowid())
+    let event_id = conn.last_insert_rowid();
+    annotate_outbox_event(conn, event_id, source, origin, assignment_id)?;
+    Ok(event_id)
 }
 
 pub fn decode_outbox_row(id: i64, event_type: &str, payload_json: &str) -> Result<Value> {
@@ -45,10 +105,28 @@ pub fn decode_outbox_row(id: i64, event_type: &str, payload_json: &str) -> Resul
         .ok_or_else(|| anyhow::anyhow!("outbox event {id} is not a JSON object"))?;
     object.entry("v").or_insert_with(|| json!(BUS_VERSION));
     object.entry("id").or_insert_with(|| json!(id));
+    object.entry("event_id").or_insert_with(|| json!(id));
+    object
+        .entry("schema_version")
+        .or_insert_with(|| json!(SCHEMA_VERSION));
     object.entry("type").or_insert_with(|| json!(event_type));
     object.entry("data").or_insert_with(|| json!({}));
     if !object["data"].is_object() {
         bail!("outbox event {id} has non-object data");
+    }
+    let source = object
+        .get("source")
+        .cloned()
+        .unwrap_or_else(|| json!("legacy"));
+    let occurred_at = object.get("ts").cloned().unwrap_or_else(|| json!(now()));
+    let data = object["data"].clone();
+    object.entry("actor").or_insert_with(|| source.clone());
+    object.entry("origin").or_insert_with(|| json!("legacy"));
+    object.entry("occurred_at").or_insert_with(|| occurred_at);
+    for key in ["from", "to"] {
+        if let Some(value) = data.get(key) {
+            object.entry(key).or_insert_with(|| value.clone());
+        }
     }
     Ok(event)
 }

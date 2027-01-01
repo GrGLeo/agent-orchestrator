@@ -12,6 +12,7 @@ use crate::core::{
     set_task_status,
 };
 use crate::db::{absolute_path, connect, init_db};
+use crate::workflow::{self, ContractError};
 
 pub const CONFIG_BEGIN: &str = "# BEGIN agent-orchestrator MCP";
 pub const CONFIG_END: &str = "# END agent-orchestrator MCP";
@@ -37,13 +38,15 @@ pub fn tool_list() -> Value {
                 "prompt": string(), "label": string(), "focus": boolean(),
                 "auto_approve": boolean(), "herdr_binary": string(),
                 "vibe_binary": string(), "agents_dir": string(), "prompts_dir": string(),
+                "force": boolean(), "reason": string(),
             }), &["agent_id"]),
         }),
         json!({
             "name": "stop_agent",
             "description": "Close an agent's herdr tab and mark it stopped",
             "inputSchema": object_schema(json!({
-                "agent_id": string(), "force": boolean(), "herdr_binary": string(),
+                "agent_id": string(), "force": boolean(), "reason": string(),
+                "herdr_binary": string(),
             }), &["agent_id"]),
         }),
         json!({
@@ -59,7 +62,7 @@ pub fn tool_list() -> Value {
             "inputSchema": object_schema(json!({
                 "from_agent": string(), "to_agent": string(), "type": string(),
                 "body": string(), "task_id": integer(), "idempotency_key": string(),
-                "force": boolean(),
+                "payload": string(), "force": boolean(), "reason": string(),
             }), &["from_agent", "to_agent", "type", "body"]),
         }),
         json!({
@@ -86,6 +89,7 @@ pub fn tool_list() -> Value {
             "description": "Set a task status",
             "inputSchema": object_schema(json!({
                 "task_id": integer(), "status": string(), "actor": string(),
+                "force": boolean(), "reason": string(),
             }), &["task_id", "status"]),
         }),
         json!({
@@ -93,6 +97,7 @@ pub fn tool_list() -> Value {
             "description": "Send an implemented task to review",
             "inputSchema": object_schema(json!({
                 "task_id": integer(), "reviewer_id": string(), "body": string(),
+                "force": boolean(), "reason": string(),
             }), &["task_id"]),
         }),
         json!({
@@ -157,6 +162,9 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
             bool_arg(args, "focus"),
             optional_string(args, "label"),
             &options,
+            workflow::origin::MCP,
+            bool_arg(args, "force"),
+            optional_string(args, "reason"),
         )?;
         send_wake(db_path, "mcp:spawn_agent", None);
         return Ok(serde_json::to_value(result)?);
@@ -167,6 +175,8 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
             string_arg(args, "agent_id")?,
             optional_string(args, "herdr_binary").unwrap_or("herdr"),
             bool_arg(args, "force"),
+            workflow::origin::MCP,
+            optional_string(args, "reason"),
         )?;
         send_wake(db_path, "mcp:stop_agent", None);
         return Ok(serde_json::to_value(result)?);
@@ -181,6 +191,7 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 optional_string(args, "spec").unwrap_or(""),
                 optional_string(args, "gitlab_issue"),
                 "orchestrator",
+                workflow::origin::MCP,
             )?;
             json!({"task_id": task_id, "title": string_arg(args, "title")?, "status": "open"})
         }
@@ -193,9 +204,11 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 string_arg(args, "body")?,
                 optional_id(args, "task_id"),
                 None,
-                "{}",
+                optional_string(args, "payload").unwrap_or("{}"),
                 optional_string(args, "idempotency_key"),
                 bool_arg(args, "force"),
+                optional_string(args, "reason"),
+                workflow::origin::MCP,
             )?;
             serde_json::to_value(outcome)?
         }
@@ -223,6 +236,9 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 task_id,
                 status,
                 optional_string(args, "actor").unwrap_or("orchestrator"),
+                workflow::origin::MCP,
+                bool_arg(args, "force"),
+                optional_string(args, "reason"),
             )?;
             json!(format!("task {task_id} -> {status}"))
         }
@@ -233,6 +249,9 @@ pub fn call_tool(db_path: &Path, name: &str, args: &Map<String, Value>) -> Resul
                 optional_string(args, "reviewer_id"),
                 "orchestrator",
                 optional_string(args, "body"),
+                workflow::origin::MCP,
+                bool_arg(args, "force"),
+                optional_string(args, "reason"),
             )?;
             serde_json::to_value(review)?
         }
@@ -258,6 +277,15 @@ fn error_response(id: Value, code: i64, message: &str) -> Value {
         "id": id,
         "error": {"code": code, "message": message},
     })
+}
+
+fn tool_error(error: &anyhow::Error) -> (String, Option<Value>) {
+    if let Some(contract) = error.downcast_ref::<ContractError>() {
+        let data = serde_json::to_value(contract)
+            .unwrap_or_else(|_| json!({"code": contract.code, "message": &contract.message}));
+        return (data.to_string(), Some(data));
+    }
+    (error.to_string(), None)
 }
 
 pub fn serve(db_path: &Path) -> Result<()> {
@@ -319,13 +347,17 @@ pub fn serve(db_path: &Path) -> Result<()> {
                             }),
                         )
                     }
-                    Err(error) => response(
-                        id,
-                        json!({
-                            "content": [{"type": "text", "text": error.to_string()}],
+                    Err(error) => {
+                        let (text, data) = tool_error(&error);
+                        let mut result = json!({
+                            "content": [{"type": "text", "text": text}],
                             "isError": true,
-                        }),
-                    ),
+                        });
+                        if let Some(data) = data {
+                            result["data"] = data;
+                        }
+                        response(id, result)
+                    }
                 }
             }
             _ => error_response(id, -32601, &format!("method '{method}' not found")),

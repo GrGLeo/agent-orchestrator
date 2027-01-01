@@ -99,17 +99,76 @@ fn migrate_tasks_status(conn: &Connection) -> Result<()> {
     }
 }
 
+fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [table],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
+fn dedup_active_assignments(conn: &Connection) -> Result<()> {
+    if !table_exists(conn, "messages")? {
+        return Ok(());
+    }
+    conn.execute(
+        "UPDATE messages SET status = 'done' \
+         WHERE task_id IS NOT NULL AND type = 'assign' AND status IN ('pending', 'ack') \
+         AND id NOT IN (\
+             SELECT MAX(id) FROM messages \
+             WHERE task_id IS NOT NULL AND type = 'assign' AND status IN ('pending', 'ack') \
+             GROUP BY task_id\
+         )",
+        [],
+    )?;
+    Ok(())
+}
+
+fn ensure_watch_event_column(conn: &Connection) -> Result<()> {
+    let present = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('task_watch_state') WHERE name = 'last_event_id'",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if present == 0 {
+        conn.execute(
+            "ALTER TABLE task_watch_state ADD COLUMN last_event_id INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn init_db(path: &Path) -> Result<()> {
     let conn = connect(path)?;
     if tasks_needs_status_migration(&conn)? {
         migrate_tasks_status(&conn)?;
     }
+    dedup_active_assignments(&conn)?;
     conn.execute_batch(SCHEMA)?;
+    ensure_watch_event_column(&conn)?;
     Ok(())
 }
 
 pub fn transaction<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
     conn.execute_batch("BEGIN")?;
+    match f() {
+        Ok(value) => {
+            conn.execute_batch("COMMIT")?;
+            Ok(value)
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK");
+            Err(e)
+        }
+    }
+}
+
+pub fn transaction_immediate<T>(conn: &Connection, f: impl FnOnce() -> Result<T>) -> Result<T> {
+    conn.execute_batch("BEGIN IMMEDIATE")?;
     match f() {
         Ok(value) => {
             conn.execute_batch("COMMIT")?;

@@ -15,6 +15,7 @@ use crate::core::{request_review, ReviewResult};
 use crate::db::{connect, init_db, log_event, now, task_by_id, transaction};
 use crate::herdr::HerdrClient;
 use crate::model::Task;
+use crate::workflow;
 
 const TASK_EVENTS: &[&str] = &[
     "task.created",
@@ -102,39 +103,130 @@ fn reconcile_task(
     task: &Task,
     orch_pane: Option<&str>,
     options: &WatchOptions,
+    event: Option<(&Value, i64)>,
 ) -> Result<(Option<Value>, Option<ReviewResult>)> {
+    let event_id = event.map(|(_, id)| id);
     let state = conn
         .query_row(
-            "SELECT last_status, last_assignee FROM task_watch_state WHERE task_id = ?",
+            "SELECT last_status, last_assignee, last_event_id FROM task_watch_state WHERE task_id = ?",
             [task.id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
         )
         .optional()?;
-    let Some((last_status, last_assignee)) = state else {
+    let Some((last_status, last_assignee, last_event_id)) = state else {
         transaction(conn, || {
             conn.execute(
-                "INSERT INTO task_watch_state (task_id, last_status, last_assignee, updated_at) \
-                 VALUES (?, ?, ?, ?)",
-                (task.id, &task.status, &task.assignee, now()),
+                "INSERT INTO task_watch_state (task_id, last_status, last_assignee, last_event_id, updated_at) \
+                 VALUES (?, ?, ?, ?, ?)",
+                (
+                    task.id,
+                    &task.status,
+                    &task.assignee,
+                    event_id.unwrap_or(0),
+                    now(),
+                ),
             )?;
             Ok(())
         })?;
         return Ok((None, None));
     };
-    if last_status == task.status && last_assignee == task.assignee {
+    if let Some((event, id)) = event {
+        if last_event_id >= id {
+            return Ok((None, None));
+        }
+        if event["type"].as_str() == Some("task.created") {
+            transaction(conn, || {
+                conn.execute(
+                    "UPDATE task_watch_state SET last_status = ?, last_assignee = ?, \
+                     last_event_id = ?, updated_at = ? WHERE task_id = ?",
+                    (&task.status, &task.assignee, id, now(), task.id),
+                )?;
+                Ok(())
+            })?;
+            return Ok((None, None));
+        }
+    }
+
+    let (from, to, assignee, actor, origin) = if let Some((event, _)) = event {
+        let data = &event["data"];
+        let from = event["from"]
+            .as_str()
+            .or_else(|| data["from"].as_str())
+            .unwrap_or(&last_status)
+            .to_string();
+        let to = event["to"]
+            .as_str()
+            .or_else(|| data["to"].as_str())
+            .unwrap_or(&task.status)
+            .to_string();
+        let assignee = if data["assignee"].is_null() {
+            None
+        } else {
+            data["assignee"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| task.assignee.clone())
+        };
+        let actor = event["actor"]
+            .as_str()
+            .or_else(|| event["source"].as_str())
+            .unwrap_or(workflow::origin::LEGACY)
+            .to_string();
+        let origin = event["origin"]
+            .as_str()
+            .unwrap_or(workflow::origin::LEGACY)
+            .to_string();
+        (from, to, assignee, actor, origin)
+    } else {
+        if last_status == task.status && last_assignee == task.assignee {
+            return Ok((None, None));
+        }
+        (
+            last_status.clone(),
+            task.status.clone(),
+            task.assignee.clone(),
+            workflow::origin::LEGACY.to_string(),
+            workflow::origin::POLL.to_string(),
+        )
+    };
+    if last_status == to && last_assignee == assignee {
+        if let Some(id) = event_id {
+            transaction(conn, || {
+                conn.execute(
+                    "UPDATE task_watch_state SET last_event_id = ?, updated_at = ? WHERE task_id = ?",
+                    (id, now(), task.id),
+                )?;
+                Ok(())
+            })?;
+        }
         return Ok((None, None));
     }
     let mut change = json!({
         "task_id": task.id,
-        "from": last_status,
-        "to": task.status,
-        "assignee": task.assignee,
+        "from": from,
+        "to": to,
+        "assignee": assignee,
+        "actor": actor,
+        "origin": origin,
+        "event_id": event_id,
     });
     transaction(conn, || {
         conn.execute(
-            "UPDATE task_watch_state SET last_status = ?, last_assignee = ?, updated_at = ? \
-             WHERE task_id = ?",
-            (&task.status, &task.assignee, now(), task.id),
+            "UPDATE task_watch_state SET last_status = ?, last_assignee = ?, \
+             last_event_id = ?, updated_at = ? WHERE task_id = ?",
+            (
+                change["to"].as_str().unwrap_or(""),
+                change["assignee"].as_str(),
+                event_id.unwrap_or(last_event_id),
+                now(),
+                task.id,
+            ),
         )?;
         log_event(
             conn,
@@ -142,9 +234,12 @@ fn reconcile_task(
             "watch.task_changed",
             Some(task.id),
             &format!(
-                "{} -> {}",
+                "{} -> {} (event {:?}, actor {}, origin {})",
                 change["from"].as_str().unwrap_or(""),
-                change["to"].as_str().unwrap_or("")
+                change["to"].as_str().unwrap_or(""),
+                event_id,
+                change["actor"].as_str().unwrap_or(""),
+                change["origin"].as_str().unwrap_or("")
             ),
         )?;
         Ok(())
@@ -153,19 +248,21 @@ fn reconcile_task(
     let mut review_result = None;
     if options.auto_review
         && task.status == "implemented"
+        && change["to"].as_str() == Some("implemented")
         && change["from"].as_str() != Some("implemented")
     {
-        match request_review(conn, task.id, None, "orchestrator", None) {
+        match request_review(
+            conn,
+            task.id,
+            None,
+            "orchestrator",
+            None,
+            workflow::origin::WATCH,
+            false,
+            None,
+        ) {
             Ok(review) => {
                 change["review"] = serde_json::to_value(&review)?;
-                transaction(conn, || {
-                    conn.execute(
-                        "UPDATE task_watch_state SET last_status = 'in_review', updated_at = ? \
-                         WHERE task_id = ?",
-                        (now(), task.id),
-                    )?;
-                    Ok(())
-                })?;
                 review_result = Some(review);
             }
             Err(error) => {
@@ -173,7 +270,10 @@ fn reconcile_task(
             }
         }
     }
-    if options.nudge_orchestrator {
+    if options.nudge_orchestrator
+        && workflow::task_notification_recipient(change["actor"].as_str().unwrap_or(""))
+            == Some("orchestrator")
+    {
         if let Some(pane) = orch_pane {
             if let Err(error) = client.pane_run(pane, &task_nudge_text(&change)) {
                 transaction(conn, || {
@@ -206,7 +306,7 @@ fn process_task_changes(
     let mut changes = Vec::new();
     let mut reviews = Vec::new();
     for task in tasks {
-        let (change, review) = reconcile_task(conn, client, &task, orch_pane, options)?;
+        let (change, review) = reconcile_task(conn, client, &task, orch_pane, options, None)?;
         if let Some(change) = change {
             changes.push(change);
         }
@@ -228,8 +328,9 @@ fn nudge_agent(
         return Ok(false);
     }
     let (max_id, count) = conn.query_row(
-        "SELECT MAX(id), COUNT(*) FROM messages WHERE to_agent = ? AND status = 'pending'",
-        [agent_id],
+        "SELECT MAX(id), COUNT(*) FROM messages \
+         WHERE to_agent = ? AND from_agent != ? AND status = 'pending'",
+        (agent_id, agent_id),
         |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, i64>(1)?)),
     )?;
     let Some(max_id) = max_id else {
@@ -277,6 +378,86 @@ fn nudge_agent(
             "watch.nudged",
             None,
             &format!("{agent_id} pane {pane_id} message {max_id}"),
+        )?;
+        Ok(())
+    })?;
+    Ok(true)
+}
+
+fn nudge_routed_event(
+    conn: &Connection,
+    client: &HerdrClient,
+    agent_id: &str,
+    pane_id: &str,
+    event: &Value,
+    nudge_orchestrator: bool,
+) -> Result<bool> {
+    if agent_id == "orchestrator" && !nudge_orchestrator {
+        return Ok(false);
+    }
+    let data = &event["data"];
+    let message_id = data["message_id"].as_i64().unwrap_or(0);
+    let last_nudged = conn
+        .query_row(
+            "SELECT last_nudged_message_id FROM watch_state WHERE agent_id = ?",
+            [agent_id],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if message_id == 0 || message_id <= last_nudged {
+        return Ok(false);
+    }
+    let current_status = conn
+        .query_row(
+            "SELECT status FROM messages WHERE id = ?",
+            [message_id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    if current_status.as_deref() != Some("pending") {
+        return Ok(false);
+    }
+    let task_id = event["task_id"]
+        .as_i64()
+        .or_else(|| data["task_id"].as_i64())
+        .unwrap_or(0);
+    let text = format!(
+        "[orch-watch] Routed {} message {} from {} for task {}. Inspect with: \
+         orch event list --task {} / orch task list.",
+        data["message_type"].as_str().unwrap_or("message"),
+        message_id,
+        data["from"].as_str().unwrap_or("unknown"),
+        task_id,
+        task_id
+    );
+    if let Err(error) = client.pane_run(pane_id, &text) {
+        transaction(conn, || {
+            log_event(
+                conn,
+                "watch",
+                "watch.nudge_failed",
+                None,
+                &format!("{agent_id}: {error}"),
+            )?;
+            Ok(())
+        })?;
+        return Ok(false);
+    }
+    transaction(conn, || {
+        conn.execute(
+            "INSERT INTO watch_state (agent_id, last_nudged_message_id, last_nudge_at) \
+             VALUES (?, ?, ?) ON CONFLICT(agent_id) DO UPDATE SET \
+             last_nudged_message_id = excluded.last_nudged_message_id, \
+             last_nudge_at = excluded.last_nudge_at",
+            (agent_id, message_id, now()),
+        )?;
+        log_event(
+            conn,
+            "watch",
+            "watch.nudged",
+            None,
+            &format!("{agent_id} pane {pane_id} routed message {message_id}"),
         )?;
         Ok(())
     })?;
@@ -337,6 +518,7 @@ fn process_outbox(
                                 &task,
                                 live_panes.get("orchestrator").map(String::as_str),
                                 options,
+                                Some((&event, id)),
                             )?;
                             if let Some(change) = change {
                                 outcome.task_changes.push(change);
@@ -349,12 +531,49 @@ fn process_outbox(
                 } else if kind == "message.created" {
                     let data = &event["data"];
                     let status = data["status"].as_str().unwrap_or("pending");
-                    let target = data["to"].as_str().unwrap_or("");
-                    if status == "pending" && options.allows(target) && !target.is_empty() {
-                        if let Some(pane) = live_panes.get(target) {
-                            if nudge_agent(conn, client, target, pane, options.nudge_orchestrator)?
-                            {
-                                outcome.nudged.push(target.to_string());
+                    let from = data["from"].as_str().unwrap_or("");
+                    let to = data["to"].as_str().unwrap_or("");
+                    let message_type = data["message_type"].as_str().unwrap_or("");
+                    if status == "pending" {
+                        let mut recipients =
+                            workflow::message_notification_recipients(message_type, from, to);
+                        if message_type == "review.verdict" && from != to {
+                            if let Some(task_id) = event["task_id"].as_i64() {
+                                if let Some(assignee) =
+                                    task_by_id(conn, task_id)?.and_then(|task| task.assignee)
+                                {
+                                    if assignee != from && !recipients.contains(&assignee) {
+                                        recipients.push(assignee);
+                                    }
+                                }
+                            }
+                        }
+                        for target in recipients {
+                            if !options.allows(&target) {
+                                continue;
+                            }
+                            if let Some(pane) = live_panes.get(&target) {
+                                let nudged = if target == to {
+                                    nudge_agent(
+                                        conn,
+                                        client,
+                                        &target,
+                                        pane,
+                                        options.nudge_orchestrator,
+                                    )?
+                                } else {
+                                    nudge_routed_event(
+                                        conn,
+                                        client,
+                                        &target,
+                                        pane,
+                                        &event,
+                                        options.nudge_orchestrator,
+                                    )?
+                                };
+                                if nudged {
+                                    outcome.nudged.push(target);
+                                }
                             }
                         }
                     }

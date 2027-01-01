@@ -236,3 +236,139 @@ fn socket_wakeup_beats_long_poll_interval() {
     guard.0.kill().unwrap();
     guard.0.wait().unwrap();
 }
+
+#[test]
+fn only_the_recipient_is_nudged_for_new_mail() {
+    let env = Env::new();
+    env.spawn("dev-1", "developer", None);
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "orchestrator",
+        "--to",
+        "dev-1",
+        "--type",
+        "question",
+        "--body",
+        "Which provider?",
+    ]));
+
+    let first: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(first["nudged"], serde_json::json!(["dev-1"]));
+
+    run_ok(env.cmd().args(["message", "ack", "--id", "1", "--done"]));
+    run_ok(env.cmd().args([
+        "message",
+        "send",
+        "--from",
+        "dev-1",
+        "--to",
+        "orchestrator",
+        "--type",
+        "answer",
+        "--body",
+        "GitHub",
+    ]));
+
+    let second: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(second["nudged"], serde_json::json!(["orchestrator"]));
+    let third: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(third["nudged"], serde_json::json!([]));
+}
+
+#[test]
+fn orchestrator_is_not_nudged_for_its_own_review_request() {
+    let env = Env::new();
+    env.create_task("Implement login");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    env.watch_once(false);
+
+    run_ok(env.cmd().args(["task", "request-review", "--id", "1"]));
+    let result: serde_json::Value = serde_json::from_str(&env.watch_once(false)).unwrap();
+    assert_eq!(result["nudged"], serde_json::json!(["rev-1"]));
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(
+        !log.lines()
+            .any(|line| { line.starts_with("pane run w1:p1 :: [orch-watch] Task") }),
+        "orchestrator was nudged about its own review request:\n{log}"
+    );
+}
+
+#[test]
+fn orchestrator_status_change_does_not_nudge_self() {
+    let env = Env::new();
+    env.create_task("Implement login");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "in_progress",
+        "--actor",
+        "orchestrator",
+    ]));
+    env.watch_once(false);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(!log
+        .lines()
+        .any(|line| { line.starts_with("pane run w1:p1 :: [orch-watch] Task") }));
+}
+
+#[test]
+fn developer_status_change_still_nudges_orchestrator() {
+    let env = Env::new();
+    env.create_task("Implement login");
+    env.spawn("dev-1", "developer", Some(1));
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "dev-1",
+    ]));
+    env.watch_once(false);
+    let log = std::fs::read_to_string(&env.fake.log).unwrap();
+    assert!(log.lines().any(|line| {
+        line.starts_with("pane run w1:p1 :: [orch-watch] Task 1 changed: open -> implemented")
+    }));
+}
+
+#[test]
+fn orchestrator_implemented_still_triggers_auto_review() {
+    let env = Env::new();
+    env.create_task("Implement login");
+    env.spawn("dev-1", "developer", Some(1));
+    env.spawn("rev-1", "reviewer", None);
+    env.watch_once(false);
+    run_ok(env.cmd().args([
+        "task",
+        "set-status",
+        "--id",
+        "1",
+        "--status",
+        "implemented",
+        "--actor",
+        "orchestrator",
+    ]));
+    env.watch_once(true);
+    assert_eq!(
+        scalar(&env.db, "SELECT status FROM tasks WHERE id = 1"),
+        "in_review"
+    );
+    assert_eq!(
+        scalar(
+            &env.db,
+            "SELECT to_agent FROM messages WHERE type = 'review.request'"
+        ),
+        "rev-1"
+    );
+}

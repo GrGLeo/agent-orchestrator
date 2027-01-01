@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use rusqlite::Connection;
 use serde::Serialize;
 
-use crate::core::create_task;
+use crate::core::{create_task, mark_task_seen};
 use crate::db::{
     absolute_path, agent_by_id, connect, init_db, log_event, now, require_agent, task_by_id,
     transaction, upsert_workspace, workspace_by_agent,
@@ -543,6 +543,7 @@ pub fn spawn_agent(
                     assign_message_id.unwrap()
                 ),
             )?;
+            mark_task_seen(&conn, id)?;
         }
         Ok(())
     })?;

@@ -72,6 +72,19 @@ pub fn list_tasks(conn: &Connection, status: Option<&str>) -> Result<Vec<Task>> 
     Ok(rows)
 }
 
+pub fn mark_task_seen(conn: &Connection, task_id: i64) -> Result<()> {
+    let task =
+        task_by_id(conn, task_id)?.ok_or_else(|| anyhow::anyhow!("task {task_id} not found"))?;
+    conn.execute(
+        "INSERT INTO task_watch_state (task_id, last_status, last_assignee, updated_at) \
+         VALUES (?, ?, ?, ?) ON CONFLICT(task_id) DO UPDATE SET \
+         last_status = excluded.last_status, last_assignee = excluded.last_assignee, \
+         updated_at = excluded.updated_at",
+        (task.id, &task.status, &task.assignee, now()),
+    )?;
+    Ok(())
+}
+
 pub fn set_task_status(conn: &Connection, task_id: i64, status: &str, actor: &str) -> Result<()> {
     validate_status(status)?;
     transaction(conn, || {
@@ -83,6 +96,9 @@ pub fn set_task_status(conn: &Connection, task_id: i64, status: &str, actor: &st
             bail!("task {task_id} not found");
         }
         log_event(conn, actor, "task.status_changed", Some(task_id), status)?;
+        if actor == "orchestrator" && status != "implemented" {
+            mark_task_seen(conn, task_id)?;
+        }
         Ok(())
     })
 }
@@ -420,6 +436,9 @@ pub fn request_review(
             Some(task_id),
             Some(&format!("task-{task_id}")),
         )?;
+        if requester == "orchestrator" {
+            mark_task_seen(conn, task_id)?;
+        }
         Ok(ReviewResult {
             task_id,
             reviewer_id: reviewer,

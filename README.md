@@ -127,6 +127,13 @@ The watcher:
 3. Uses shared watch state to deduplicate live events and fallback polling.
 4. Nudges live herdr panes and optionally routes `implemented` tasks to review.
 
+Notifications are recipient-only. Orchestrator-initiated review requests,
+spawn assignments, and non-`implemented` status changes are marked as already
+observed, so the orchestrator doesn't respond to its own actions. Developer
+and reviewer changes still notify the orchestrator, and `implemented`
+transitions still trigger auto-review even when the orchestrator wrote the
+status.
+
 ```bash
 # Default socket: ~/.orch/bus-<database-hash>.sock
 orch watch --auto-review
